@@ -8,8 +8,8 @@
 
 use kronosdb_protocol as p;
 use kronosdb_protocol::ErrorCode;
-use kronosdb_protocol::net::Failure;
 use kronosdb_protocol::net::server::{Inbound, ServerStream, StreamSender};
+use kronosdb_protocol::net::{Failure, feature};
 
 use super::Ctx;
 use super::convert::invalid;
@@ -214,6 +214,11 @@ pub async fn open_query_handlers(ctx: Ctx, stream: ServerStream) -> Result<(), F
         component_name: open.component_name.to_string(),
     };
     let (mut handlers, mut queue) = ctx.deps.hub.open_query_handlers(bus, who);
+    // Only a client that asked is sent subscription queries it is not to
+    // answer: one that did not would take the frame for a violation.
+    if ctx.session.has(feature::SHARED_SUBSCRIPTION_QUERIES) {
+        handlers.joins_subscriptions();
+    }
     loop {
         tokio::select! {
             _ = handlers.cancelled() => {
@@ -243,6 +248,12 @@ pub async fn open_query_handlers(ctx: Ctx, stream: ServerStream) -> Result<(), F
                         }))
                         .await
                     }
+                    ToQueryHandler::JoinSubscription(subscription) => {
+                        out.send(&p::Frame::JoinSubscriptionQuery(p::JoinSubscriptionQuery {
+                            subscription: wire::wire_subscription(subscription),
+                        }))
+                        .await
+                    }
                     ToQueryHandler::SubscriptionPermits { subscription_id, permits } => {
                         out.send(&p::Frame::SubscriptionQueryPermits(p::SubscriptionQueryPermits {
                             subscription_id,
@@ -268,8 +279,18 @@ pub async fn open_query_handlers(ctx: Ctx, stream: ServerStream) -> Result<(), F
                         if s.query.is_empty() {
                             return Err(invalid("a subscription needs a query name"));
                         }
-                        handlers.subscribe(s.query);
+                        let open = handlers.subscribe(s.query);
                         ack(&out, s.instruction_id).await;
+                        // The subscriptions of this query that were open
+                        // before the handler came are its to hold as well.
+                        for subscription in open {
+                            let join = p::Frame::JoinSubscriptionQuery(p::JoinSubscriptionQuery {
+                                subscription: wire::wire_subscription(&subscription),
+                            });
+                            if out.send(&join).await.is_err() {
+                                return Ok(());
+                            }
+                        }
                     }
                     Ok(p::Frame::UnsubscribeQuery(u)) => {
                         handlers.unsubscribe(u.query);

@@ -19,6 +19,7 @@ use dashmap::mapref::entry::Entry;
 use kronosdb_eventstore::raft::handler_registry::HandlerKind;
 use kronosdb_messaging::command::CommandResult;
 use kronosdb_messaging::query::QueryResult;
+use kronosdb_messaging::subscription::{Ended as EndedSubscription, SubscriptionQuery};
 use kronosdb_messaging::types::{ClientId, ComponentName};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -26,7 +27,6 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use super::Hub;
 use super::bus::{Bus, Link};
-use super::subscriptions::update_of;
 use super::table::QUERY_LOAD_FACTOR;
 use super::types::{
     SubscriptionEvent, ToCommandHandler, ToQueryHandler, TopologyChange, TopologyEvent, Who,
@@ -62,6 +62,8 @@ pub(super) struct Ended {
     pub(super) cancelled_in_flight: usize,
     /// Commands the stream never took, which fail as no handler.
     pub(super) not_sent: usize,
+    /// Subscription queries that ended because no other handler holds them.
+    pub(super) subscriptions: Vec<EndedSubscription>,
 }
 
 impl Hub {
@@ -103,6 +105,7 @@ impl Hub {
                     subscribed: link.subscribed.len(),
                     cancelled_in_flight: lost.len(),
                     not_sent: not_sent.len(),
+                    subscriptions: Vec::new(),
                 }
             }
             _ => return None,
@@ -121,8 +124,9 @@ impl Hub {
     }
 
     /// Ends the client's query stream on `bus`, if `which` covers it, like
-    /// [`end_command_stream`](Hub::end_command_stream). The subscriptions
-    /// it served end, and the queries waiting on it stop waiting.
+    /// [`end_command_stream`](Hub::end_command_stream). The queries waiting
+    /// on it stop waiting, and it no longer holds subscription queries: one
+    /// that another handler holds goes on, any other ends.
     pub(super) fn end_query_stream(
         self: &Arc<Self>,
         bus: &Bus,
@@ -135,20 +139,25 @@ impl Hub {
                 entry.get().cancel.cancel();
                 let client = ClientId(client_id.to_string());
                 bus.engine.remove_query_client(&client);
-                // Its subscribers would otherwise wait for updates that
-                // cannot come, and queries waiting on this handler for
-                // answers that cannot come.
-                bus.engine.fail_handler_subscriptions(&client);
+                // Subscribers nobody else can send updates to would
+                // otherwise wait for updates that cannot come, and queries
+                // waiting on this handler for answers that cannot come.
+                let left = bus.engine.subscription_handler_left(&client, None);
                 bus.handler_gone(client_id);
                 let link = entry.remove();
                 Ended {
                     subscribed: link.subscribed.len(),
                     cancelled_in_flight: 0,
                     not_sent: 0,
+                    subscriptions: left.ended,
                 }
             }
             _ => return None,
         };
+        // With the link's lock released: this looks other links up.
+        for subscription in &ended.subscriptions {
+            bus.subscription_over(subscription, None);
+        }
         self.sync_routing(client_id);
         self.announce(
             TopologyEvent::HandlerDeregistered,
@@ -229,13 +238,14 @@ impl Hub {
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel(HANDLER_QUEUE);
         let link = Link::new(stream, tx, cancel.clone());
+        let mut ended_subscriptions = Vec::new();
         let older = match bus.query_links.entry(who.client_id.clone()) {
             Entry::Occupied(mut entry) => {
-                // The subscriptions the older stream served get no more
-                // updates, and the queries waiting on it no answers.
+                // The older stream holds no subscriptions any more, and the
+                // queries waiting on it get no answers.
                 let client = ClientId(who.client_id.clone());
                 bus.engine.remove_query_client(&client);
-                bus.engine.fail_handler_subscriptions(&client);
+                ended_subscriptions = bus.engine.subscription_handler_left(&client, None).ended;
                 bus.handler_gone(&who.client_id);
                 Some(std::mem::replace(entry.get_mut(), link))
             }
@@ -244,6 +254,9 @@ impl Hub {
                 None
             }
         };
+        for subscription in &ended_subscriptions {
+            bus.subscription_over(subscription, None);
+        }
         if let Some(older) = older {
             older.cancel.cancel();
             self.sync_routing(&who.client_id);
@@ -416,20 +429,37 @@ impl QueryHandlers {
         (link.stream == self.stream).then(|| change(&mut link))
     }
 
-    pub fn subscribe(&mut self, query: &str) {
-        use kronosdb_messaging::api::QueryDispatcher;
+    /// This stream takes subscription queries another handler answers the
+    /// initial result of: its connection was granted the feature. Said
+    /// before anything is subscribed.
+    pub fn joins_subscriptions(&mut self) {
+        self.with_link(|link| link.joins = true);
+    }
+
+    /// Handles `query` from here on. Returns the open subscription queries
+    /// of that name the stream now holds too, for the caller to send it:
+    /// their handlers are whoever handles the query, also one that started
+    /// after they opened.
+    pub fn subscribe(&mut self, query: &str) -> Vec<Arc<SubscriptionQuery>> {
+        use kronosdb_messaging::api::{QueryDispatcher, SubscriptionQueryDispatcher};
+        let client = ClientId(self.who.client_id.clone());
         let held = self.with_link(|link| {
             self.bus.engine.subscribe_query(
                 query.to_string(),
-                ClientId(self.who.client_id.clone()),
+                client.clone(),
                 ComponentName(self.who.component_name.clone()),
             );
             link.subscribed.insert(query.to_string(), QUERY_LOAD_FACTOR);
+            if link.joins {
+                self.bus.engine.join_subscriptions(query, &client)
+            } else {
+                Vec::new()
+            }
         });
-        if held.is_none() {
+        let Some(joined) = held else {
             tracing::debug!(client_id = %self.who.client_id, query, "subscribe on a replaced query handler stream ignored");
-            return;
-        }
+            return Vec::new();
+        };
         self.hub.sync_routing(&self.who.client_id);
         self.hub.announce(
             TopologyEvent::HandlerRegistered,
@@ -437,18 +467,31 @@ impl QueryHandlers {
             query,
             &self.who,
         );
+        joined
     }
 
     pub fn unsubscribe(&mut self, query: &str) {
-        use kronosdb_messaging::api::QueryDispatcher;
+        use kronosdb_messaging::api::{QueryDispatcher, SubscriptionQueryDispatcher};
+        let client = ClientId(self.who.client_id.clone());
         let held = self.with_link(|link| {
+            self.bus.engine.unsubscribe_query(query, &client);
+            link.subscribed.remove(query);
+            // It holds the query's subscriptions no longer.
             self.bus
                 .engine
-                .unsubscribe_query(query, &ClientId(self.who.client_id.clone()));
-            link.subscribed.remove(query);
+                .subscription_handler_left(&client, Some(query))
         });
-        if held.is_none() {
+        let Some(left) = held else {
             return;
+        };
+        for subscription in &left.ended {
+            self.bus.subscription_over(subscription, None);
+        }
+        for subscription_id in left.continuing {
+            self.bus.nudge_query_handler(
+                &self.who.client_id,
+                ToQueryHandler::CancelSubscription { subscription_id },
+            );
         }
         self.hub.sync_routing(&self.who.client_id);
         self.hub.announce(
@@ -490,36 +533,10 @@ impl QueryHandlers {
         self.bus.handler_done(&self.who.client_id, request_id);
     }
 
-    /// The handler's word on a subscription query it serves.
+    /// The handler's word on a subscription query it holds.
     pub fn subscription_event(&self, subscription_id: &str, event: SubscriptionEvent) {
-        use kronosdb_messaging::api::SubscriptionQueryDispatcher;
-        match event {
-            // The initial result goes to the subscriber ahead of every
-            // update, by its own path.
-            SubscriptionEvent::Initial(result) => {
-                if let Some((_, initial)) = self.bus.initials.remove(subscription_id) {
-                    let _ = initial.send(result);
-                } else {
-                    tracing::warn!(
-                        subscription_id,
-                        "subscription initial result dropped: subscriber gone or already answered"
-                    );
-                }
-            }
-            event => {
-                let terminal = event.is_terminal();
-                let Some(update) = update_of(subscription_id, event) else {
-                    return;
-                };
-                self.bus.engine.send_update(subscription_id, update);
-                if terminal {
-                    // The terminal message is in the subscriber's buffer;
-                    // retire the subscription so its channel closes and
-                    // nothing leaks.
-                    self.bus.engine.complete_subscription(subscription_id);
-                }
-            }
-        }
+        self.bus
+            .subscription_event(subscription_id, event, Some(&self.who.client_id));
     }
 }
 

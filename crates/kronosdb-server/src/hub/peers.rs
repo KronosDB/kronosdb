@@ -17,9 +17,10 @@ use super::types::{Fault, SubscriptionEvent};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A subscription relayed to the node that owns its handler.
+/// A subscription held by the handlers of another node.
 pub struct RemoteFeed {
-    /// What the handler produced, in order. Closes when the relay ends.
+    /// What the handlers produced, in order. Closes when the relay ends;
+    /// a `NoHandler` fault says none of the node's handlers holds it.
     pub events: mpsc::Receiver<Result<SubscriptionEvent, Fault>>,
     /// Update permits the subscriber granted, to pass on to the owner.
     pub permits: mpsc::UnboundedSender<u64>,
@@ -58,13 +59,14 @@ pub trait Peers: Send + Sync {
         sink: mpsc::Sender<Result<QueryResult, Fault>>,
     ) -> BoxFuture<'a, ()>;
 
-    /// Opens a subscription on the node that owns `target_client_id`.
-    /// Dropping the feed ends the relay.
-    fn relay_subscription<'a>(
+    /// Has the handlers of `node` hold a subscription of this node.
+    /// `answering` is the one that answers its initial result, when it is
+    /// connected there. Dropping the feed ends the node's share.
+    fn join_subscription<'a>(
         &'a self,
         node: u64,
         bus: &'a str,
-        target_client_id: String,
+        answering: Option<String>,
         subscription: SubscriptionQuery,
     ) -> BoxFuture<'a, Result<RemoteFeed, Fault>>;
 }
@@ -104,11 +106,11 @@ impl Peers for NoPeers {
         })
     }
 
-    fn relay_subscription<'a>(
+    fn join_subscription<'a>(
         &'a self,
         node: u64,
         _bus: &'a str,
-        _target_client_id: String,
+        _answering: Option<String>,
         _subscription: SubscriptionQuery,
     ) -> BoxFuture<'a, Result<RemoteFeed, Fault>> {
         Box::pin(async move { Err(Fault::unavailable(format!("no route to node {node}"))) })

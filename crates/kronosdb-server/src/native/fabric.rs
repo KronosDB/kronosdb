@@ -1,6 +1,6 @@
-//! The receiving side of the messaging fabric (ADR-0007): commands,
-//! queries and subscriptions that another node chose handlers on this node
-//! for. Peers only; `auth::policy` demands the `peer` role for these.
+//! The receiving side of the messaging fabric (ADR-0007): commands and
+//! queries that another node chose handlers on this node for, and the
+//! subscription queries of other nodes that the handlers here hold. Peers only; `auth::policy` demands the `peer` role for these.
 
 use std::time::Duration;
 
@@ -90,6 +90,28 @@ pub async fn relay_subscription(ctx: Ctx, stream: ServerStream) -> Result<(), Fa
             ClientId(req.target_client_id.to_string()),
             subscription,
         ) => feed.map_err(wire::failure)?,
+        _ = inbound.cancelled() => return Ok(()),
+    };
+    send_events(&out, &mut inbound, feed, &id).await
+}
+
+pub async fn join_subscription(ctx: Ctx, stream: ServerStream) -> Result<(), Failure> {
+    let ServerStream {
+        request,
+        mut inbound,
+        out,
+    } = stream;
+    let Ok(p::Frame::JoinSubscription(req)) = request.decode() else {
+        return Err(invalid("malformed JoinSubscription"));
+    };
+    let bus = ctx.deps.hub.bus(req.bus);
+    let subscription = wire::subscription(Source(request.bytes()), &req.subscription);
+    let id = subscription.subscription_id.clone();
+    let answering = (!req.answering_client_id.is_empty())
+        .then(|| ClientId(req.answering_client_id.to_string()));
+    let feed = tokio::select! {
+        feed = ctx.deps.hub.open_subscription_share(&bus, answering, subscription)
+            => feed.map_err(wire::failure)?,
         _ = inbound.cancelled() => return Ok(()),
     };
     send_events(&out, &mut inbound, feed, &id).await

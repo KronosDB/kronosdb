@@ -66,6 +66,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 /// 60 MiB replication frame would otherwise delay a Raft heartbeat.
 pub struct PeerPool {
     transport: PeerTransportConfig,
+    /// The feature bits its connections ask the peer for.
+    features: u64,
     tls: OnceLock<Result<TlsConnector, String>>,
     slots: Mutex<HashMap<String, Slot>>,
 }
@@ -78,8 +80,15 @@ impl std::fmt::Debug for PeerPool {
 
 impl PeerPool {
     pub fn new(transport: PeerTransportConfig) -> Self {
+        Self::with_features(transport, 0)
+    }
+
+    /// A pool whose connections ask the peer for `features`. What a peer
+    /// granted is in its connection's Welcome.
+    pub fn with_features(transport: PeerTransportConfig, features: u64) -> Self {
         Self {
             transport,
+            features,
             tls: OnceLock::new(),
             slots: Mutex::new(HashMap::new()),
         }
@@ -130,6 +139,7 @@ impl PeerPool {
             tls,
             connect_timeout: CONNECT_TIMEOUT,
             window: super::PEER_WINDOW,
+            features: self.features,
             ..ConnectOptions::default()
         };
         client::connect(native, &options)

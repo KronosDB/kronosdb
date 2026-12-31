@@ -93,6 +93,12 @@ it is older or its retry window is turned off, grants nothing, and a client
 that was not granted the bit reports the failure instead of sending the append
 again, because that server would write the events a second time.
 
+A client whose query handlers hold subscription queries they were not asked to
+answer asks for feature bit 1 (`0x2`); see [Messaging](#messaging). A server
+sends [JoinSubscriptionQuery](#joinsubscriptionquery) only on a connection it
+granted the bit, because a client that does not know the frame takes it for a
+violation and closes the connection.
+
 Hello carries the credentials. The server resolves `token` and `jwt` alike —
 a static token first, then a JWT from a trusted issuer — so a client that
 cannot tell which it holds sends `token`. With TLS client certificates the
@@ -221,8 +227,9 @@ the connection binds with [BindBus](#bindbus), like contexts. Id 0 is
 
 **Dispatching.** [DispatchCommand](#dispatchcommand) is unary and answered by
 [CommandResponse](#commandresponse): whatever the handler answered, including
-its own failure in `error_code`. Two codes are the server's: `KRONOSDB-4005`
-(no answer in time) and `KRONOSDB-4006` (the handler's connection was lost).
+its own failure in `error_code`. Three codes are the server's: `KRONOSDB-4005`
+(no answer in time), `KRONOSDB-4006` (the handler's connection was lost) and
+`KRONOSDB-4008` (a subscriber stopped taking a subscription's updates).
 A RequestFailed means the command reached no handler: `unavailable` when none
 is registered or none has a permit within the timeout. Commands with the same
 `routing_key` instruction go to the same handler. [DispatchQuery](#dispatchquery)
@@ -234,8 +241,29 @@ the stream tells the handlers still working on the query
 streams [SubscriptionQueryEvent](#subscriptionqueryevent) frames: the initial
 result first, then updates, then a completion with END; the subscriber grants
 more updates with Permits and ends it with Cancel. An update beyond the
-subscriber's permits is dropped, so a handler that must not lose any holds
-them until it is told of more.
+subscriber's permits waits at the server for the next grant, and so does a
+completion behind it. A subscriber that lets 1,024 updates wait is not taking
+them: the subscription ends with `complete_exceptionally` and `KRONOSDB-4008`.
+
+One handler of the query answers a subscription's initial result. Every
+handler of the query holds the subscription: it may send it updates and end
+it. An application runs as several instances that all handle the same queries,
+and the instance that learns of a change is whichever processed the event, not
+the one that was asked for the initial result; a subscription only that one
+could update would miss every change another instance sees. So the server
+asks one handler with [HandleSubscriptionQuery](#handlesubscriptionquery) and
+tells the others with [JoinSubscriptionQuery](#joinsubscriptionquery), which
+is not answered and spends no permit; a handler that subscribes to the query
+later is told of the subscriptions that are open. This needs feature bit 1 on
+the handler's connection. A handler on a connection without it holds only the
+subscriptions it is asked to answer.
+
+An update sent while the initial result is still being worked out reaches the
+subscriber after the initial result. A subscription goes on as long as a
+handler holds it. It ends with `KRONOSDB-4006` when the last one is gone, and
+also when the handler that owes the initial result is gone before it answered.
+Updates are the subscription's, whoever sends them: two handlers that send the
+same update send it twice.
 
 **Handlers.** [OpenCommandHandlers](#opencommandhandlers) and
 [OpenQueryHandlers](#openqueryhandlers) open a stream that lives as long as
@@ -246,12 +274,17 @@ permit. Permits belong to the stream, not to a name: Permits of 100 means
 100 more commands (or queries) of whatever names the stream handles, so a
 handler grants its capacity once, typically right after opening the stream,
 and tops it up as it answers. Subscribing or unsubscribing a name leaves the
-stream's permits as they are. The server also tells a query handler when a subscriber grants
-update permits ([SubscriptionQueryPermits](#subscriptionquerypermits)) or
-leaves ([CancelSubscriptionQuery](#cancelsubscriptionquery)). A handler
+stream's permits as they are. The server also tells every query handler that
+holds a subscription when its subscriber grants update permits
+([SubscriptionQueryPermits](#subscriptionquerypermits)) and when it is over
+([CancelSubscriptionQuery](#cancelsubscriptionquery)): the subscriber left, or
+another handler ended it. A handler
 answers a subscription query with [SubscriptionQueryHandled](#subscriptionqueryhandled)
-frames: an `initial_result`, `update`s, and `complete` or
-`complete_exceptionally`.
+frames: an `initial_result` from the handler that was asked, `update`s, and
+`complete` or `complete_exceptionally`. Each handler is told the same permits
+and knows only the updates it sent itself, so what it counts is an upper
+bound: it holds updates back when it has sent that many, and the server holds
+back what several handlers together sent beyond them.
 
 Closing the stream, or the connection, unregisters everything it subscribed
 and fails the commands in flight to it with `KRONOSDB-4006`. A newer handler
@@ -273,11 +306,23 @@ announces handler registrations; [RequestReconnect](#requestreconnect) asks
 the client to move when the server is shutting down.
 
 **Between nodes.** A node forwards what it routed to another with
-[ForwardCommand](#forwardcommand), [ForwardQuery](#forwardquery) and
-[RelaySubscription](#relaysubscription), which only a principal with the
-`peer` role may send. They are answered exactly like the client requests they
-stand for; a relayed subscription takes its update permits and its cancel from
-the opening node.
+[ForwardCommand](#forwardcommand) and [ForwardQuery](#forwardquery), which
+only a principal with the `peer` role may send. They are answered exactly like
+the client requests they stand for.
+
+A subscription query belongs to the node its subscriber is connected to. That
+node sends [JoinSubscription](#joinsubscription) to every other node that has
+handlers of the query, and each has its handlers hold the subscription as
+above and sends what they say back as SubscriptionQueryEvent frames; one of
+them names the handler that answers the initial result when no handler on the
+subscriber's node does. A node takes its update permits and its cancel from
+the opening node. When none of its handlers holds the subscription any longer
+the request fails with `no_handler`, which ends that node's share and nothing
+else; the opening node asks again when handlers change, and every few seconds
+after it lost a node. A peer asks for feature bit 1 as a client does. To a
+node that does not grant it, the opening node sends
+[RelaySubscription](#relaysubscription) for the one handler that answers the
+initial result, and that node's other handlers do not hold the subscription.
 
 ## Errors
 
@@ -332,7 +377,8 @@ Within a version, a frame may gain fields at its end. A decoder therefore
 ignores bytes after the fields it knows in a frame body — and only there:
 structures inside a frame and record bodies cannot grow. Feature bits, which
 Hello requests and Welcome grants, switch on behaviour that changes the
-meaning of existing fields. Anything else is a new version.
+meaning of existing fields, and on frames the other side has to know to be
+sent. Anything else is a new version.
 
 ## Limits
 
@@ -415,6 +461,7 @@ The rest of this document is generated from `kronosdb.schema`.
 | `0x8304` | [QueryPermits](#querypermits) | server |
 | `0x0306` | [OpenSubscriptionQuery](#opensubscriptionquery) | client |
 | `0x8305` | [HandleSubscriptionQuery](#handlesubscriptionquery) | server |
+| `0x8309` | [JoinSubscriptionQuery](#joinsubscriptionquery) | server |
 | `0x8306` | [SubscriptionQueryPermits](#subscriptionquerypermits) | server |
 | `0x8307` | [CancelSubscriptionQuery](#cancelsubscriptionquery) | server |
 | `0x0307` | [SubscriptionQueryHandled](#subscriptionqueryhandled) | client |
@@ -458,6 +505,7 @@ The rest of this document is generated from `kronosdb.schema`.
 | `0x1200` | [ForwardCommand](#forwardcommand) | client |
 | `0x1201` | [ForwardQuery](#forwardquery) | client |
 | `0x1202` | [RelaySubscription](#relaysubscription) | client |
+| `0x1203` | [JoinSubscription](#joinsubscription) | client |
 
 #### Hello
 
@@ -468,7 +516,7 @@ First frame of every connection, after the 8-byte preface `KRONOSDB`.
 | Field | Type | |
 |---|---|---|
 | `version` | u16 | Highest protocol version the client speaks. |
-| `features` | u64 | Feature bits the client would like to use. Bit 0 (`0x1`): appends that can be sent again. |
+| `features` | u64 | Feature bits the client would like to use. Bit 0 (`0x1`): appends that can be sent again. Bit 1 (`0x2`): subscription queries that every handler of their query holds. |
 | `record_format` | u8 | Stored record layout the client decodes. Version 2 knows layout 3. |
 | `client_name` | str16 | Application name, shown in the admin console. |
 | `client_id` | str16 | This instance, unique per process. |
@@ -1142,6 +1190,19 @@ Asks this handler for a subscription's initial result and updates.
 |---|---|---|
 | `subscription` | [SubscriptionQuery](#subscriptionquery) |  |
 
+#### JoinSubscriptionQuery
+
+Kind `0x8309`, sent by the server.
+
+A subscription query another handler answers the initial result of. This
+handler holds it too: it may send it updates and end it, and is told of
+its permits and its cancel like the handler that was asked. Sent only on
+a connection granted feature bit 1, and not answered.
+
+| Field | Type | |
+|---|---|---|
+| `subscription` | [SubscriptionQuery](#subscriptionquery) |  |
+
 #### SubscriptionQueryPermits
 
 Kind `0x8306`, sent by the server.
@@ -1608,6 +1669,25 @@ grants update Permits and ends it with Cancel.
 |---|---|---|
 | `bus` | str16 |  |
 | `target_client_id` | str16 |  |
+| `subscription` | [SubscriptionQuery](#subscriptionquery) |  |
+
+#### JoinSubscription
+
+Kind `0x1203`, sent by the client.
+
+A subscription query for every handler of its query connected to this
+node, from the node its subscriber is connected to. `answering_client_id`
+is the handler here that answers the initial result, or empty when a
+handler elsewhere does. Answered with SubscriptionQueryEvent frames; the
+opening node grants update Permits and ends it with Cancel. It fails with
+`no_handler` when no handler here holds the subscription, or none any
+longer, which does not end the subscription for the others. Sent only on
+a connection granted feature bit 1.
+
+| Field | Type | |
+|---|---|---|
+| `bus` | str16 |  |
+| `answering_client_id` | str16 |  |
 | `subscription` | [SubscriptionQuery](#subscriptionquery) |  |
 
 ### Structures

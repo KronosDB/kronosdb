@@ -798,6 +798,277 @@ async fn a_subscriber_that_cancels_tells_its_handler() {
     );
 }
 
+// ── Every handler of a query holds its subscriptions ───────────────────
+
+/// A connection that asks for `features`, once the server is up.
+async fn connect_asking(node: &Node, features: u64) -> Client {
+    // The plain connection is the readiness barrier.
+    drop(connect(node).await);
+    let options = ConnectOptions {
+        features,
+        ..ConnectOptions::default()
+    };
+    Client::connect(&node.native, &options).await.unwrap()
+}
+
+/// An instance of an application: a handler stream for "Watch" on a
+/// connection of its own that asked for `features`.
+async fn watch_instance(
+    node: &Node,
+    id: &str,
+    features: u64,
+) -> (Client, kronosdb_client::QueryHandlers) {
+    let client = connect_asking(node, features).await;
+    let mut handlers = client
+        .default_bus()
+        .query_handlers(id, "svc", 8)
+        .await
+        .unwrap();
+    handlers.subscribe("Watch", "text").await.unwrap();
+    (client, handlers)
+}
+
+async fn open_watch(subscriber: &Client, id: &str) -> kronosdb_client::SubscriptionQueryStream {
+    within(
+        "a subscription opens",
+        subscriber
+            .default_bus()
+            .subscription_query(id, &query(id, "Watch"), 8),
+    )
+    .await
+    .unwrap()
+}
+
+async fn next_update(stream: &mut kronosdb_client::SubscriptionQueryStream) -> String {
+    match within("an update", stream.next()).await.unwrap() {
+        Some(SubscriptionEvent::Update { payload, .. }) => {
+            String::from_utf8_lossy(&payload.unwrap().data).to_string()
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
+}
+
+/// The subscription a handler stream is told of next: whether it is asked
+/// to answer it, and the subscription.
+async fn next_subscription(
+    handlers: &mut kronosdb_client::QueryHandlers,
+) -> (bool, kronosdb_client::IncomingSubscription) {
+    loop {
+        match within("a subscription", handlers.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            QueryHandlerEvent::Subscription(sub) => return (true, sub),
+            QueryHandlerEvent::JoinSubscription(sub) => return (false, sub),
+            _ => {}
+        }
+    }
+}
+
+/// Two instances of an application handle the same query. The server asks
+/// one for a subscription's initial result; the event that changes the
+/// answer is processed by whichever instance owns it. Both must reach the
+/// subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_instance_that_handles_a_query_can_send_updates_to_its_subscriptions() {
+    let node = spawn("sub-shared", &[]);
+    let shared = kronosdb_client::feature::SHARED_SUBSCRIPTION_QUERIES;
+    let (_c1, mut first) = watch_instance(&node, "instance-1", shared).await;
+    let (_c2, mut second) = watch_instance(&node, "instance-2", shared).await;
+    let subscriber = connect(&node).await;
+    let mut stream = open_watch(&subscriber, "sub-1").await;
+
+    let (first_answers, in_first) = next_subscription(&mut first).await;
+    let (second_answers, in_second) = next_subscription(&mut second).await;
+    assert_ne!(first_answers, second_answers, "exactly one is asked");
+    let (answering, joined) = if first_answers {
+        (&in_first, &in_second)
+    } else {
+        (&in_second, &in_first)
+    };
+    assert_eq!(joined.subscription_id, "sub-1");
+    assert_eq!(joined.query.name, "Watch");
+    assert_eq!(joined.permits, 8);
+
+    // The one that was not asked is faster than the initial result.
+    joined.update(payload("early")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    answering
+        .initial(&Reply::ok("sub-1", payload("initial")))
+        .await
+        .unwrap();
+    match within("the initial result", stream.next()).await.unwrap() {
+        Some(SubscriptionEvent::Initial(initial)) => assert_eq!(text(&initial), "initial"),
+        other => panic!("the initial result comes first, got {other:?}"),
+    }
+    assert_eq!(next_update(&mut stream).await, "early");
+    answering
+        .update(payload("from the one asked"))
+        .await
+        .unwrap();
+    assert_eq!(next_update(&mut stream).await, "from the one asked");
+    joined.update(payload("from the other")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "from the other");
+
+    // Both are listed as its handlers.
+    let listed = admin_json(&node, "/api/v1/subscriptions").await;
+    assert_eq!(
+        listed[0]["handler_client_ids"].as_array().map(Vec::len),
+        Some(2),
+        "{listed}"
+    );
+
+    // The one that was not asked ends it; the other is told to stop.
+    joined.complete().await.unwrap();
+    assert_eq!(
+        within("the completion", stream.next()).await.unwrap(),
+        Some(SubscriptionEvent::Complete)
+    );
+    let asked = if first_answers {
+        &mut first
+    } else {
+        &mut second
+    };
+    loop {
+        if let QueryHandlerEvent::CancelSubscription(id) =
+            within("the cancel", asked.next()).await.unwrap().unwrap()
+        {
+            assert_eq!(id, "sub-1");
+            break;
+        }
+    }
+}
+
+/// An instance that starts while a subscription is open holds it from then
+/// on, and the subscription goes on when the instance that answered it
+/// stops, as in a rolling restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_moves_on_to_the_instances_that_come_as_others_go() {
+    let node = spawn("sub-rolling", &[]);
+    let shared = kronosdb_client::feature::SHARED_SUBSCRIPTION_QUERIES;
+    let (old_connection, mut old) = watch_instance(&node, "instance-old", shared).await;
+    let subscriber = connect(&node).await;
+    let mut stream = open_watch(&subscriber, "sub-1").await;
+    let (asked, in_old) = next_subscription(&mut old).await;
+    assert!(asked);
+    in_old
+        .initial(&Reply::ok("sub-1", payload("initial")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        within("the initial result", stream.next()).await.unwrap(),
+        Some(SubscriptionEvent::Initial(_))
+    ));
+
+    // The new instance is told of what was open before it came.
+    let (_new_connection, mut new) = watch_instance(&node, "instance-new", shared).await;
+    let (asked, in_new) = next_subscription(&mut new).await;
+    assert!(!asked);
+    assert_eq!(in_new.subscription_id, "sub-1");
+
+    // The old instance stops.
+    drop(old);
+    drop(in_old);
+    drop(old_connection);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    in_new.update(payload("from the new one")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "from the new one");
+
+    // The last instance stops: the subscriber is told, not left waiting.
+    drop(new);
+    drop(in_new);
+    drop(_new_connection);
+    match within("the loss", stream.next()).await.unwrap() {
+        Some(SubscriptionEvent::Failed { error_code, .. }) => {
+            assert_eq!(error_code, "KRONOSDB-4006");
+        }
+        other => panic!("expected the loss, got {other:?}"),
+    }
+}
+
+/// A client that did not ask for the feature does not know the frame, and
+/// an unknown frame closes its connection: it is only ever asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_did_not_ask_is_only_given_the_subscriptions_it_answers() {
+    let node = spawn("sub-unshared", &[]);
+    let (first_connection, mut first) = watch_instance(&node, "instance-1", 0).await;
+    let (second_connection, mut second) = watch_instance(&node, "instance-2", 0).await;
+    let subscriber = connect(&node).await;
+    let _stream = open_watch(&subscriber, "sub-1").await;
+
+    let mut told = 0;
+    for handlers in [&mut first, &mut second] {
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(500), handlers.next()).await {
+            assert!(
+                matches!(event.unwrap().unwrap(), QueryHandlerEvent::Subscription(_)),
+                "only the one that answers is told"
+            );
+            told += 1;
+        }
+    }
+    assert_eq!(told, 1);
+    // Both connections are as they were.
+    for connection in [&first_connection, &second_connection] {
+        connection.default_context().head().await.unwrap();
+    }
+}
+
+/// Updates wait at the server for a subscriber that has spent its permits:
+/// each instance knows only what it sent itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_from_several_instances_wait_for_the_subscribers_permits() {
+    let node = spawn("sub-shared-permits", &[]);
+    let shared = kronosdb_client::feature::SHARED_SUBSCRIPTION_QUERIES;
+    let (_c1, mut first) = watch_instance(&node, "instance-1", shared).await;
+    let (_c2, mut second) = watch_instance(&node, "instance-2", shared).await;
+    let subscriber = connect(&node).await;
+    let mut stream = within(
+        "a subscription opens",
+        subscriber
+            .default_bus()
+            .subscription_query("sub-1", &query("sub-1", "Watch"), 4),
+    )
+    .await
+    .unwrap();
+    let (first_answers, in_first) = next_subscription(&mut first).await;
+    let (_, in_second) = next_subscription(&mut second).await;
+    let answering = if first_answers { &in_first } else { &in_second };
+    answering
+        .initial(&Reply::ok("sub-1", payload("initial")))
+        .await
+        .unwrap();
+
+    // Each instance sends as many as the subscriber said it takes: twice
+    // what it asked for arrives at the server before it has read any.
+    for n in 0..4 {
+        in_first
+            .update(payload(&format!("first-{n}")))
+            .await
+            .unwrap();
+        in_second
+            .update(payload(&format!("second-{n}")))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(matches!(
+        within("the initial result", stream.next()).await.unwrap(),
+        Some(SubscriptionEvent::Initial(_))
+    ));
+    // Reading grants permits back, and none of the eight is lost.
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        seen.push(next_update(&mut stream).await);
+    }
+    seen.sort();
+    let mut expected: Vec<String> = (0..4)
+        .flat_map(|n| [format!("first-{n}"), format!("second-{n}")])
+        .collect();
+    expected.sort();
+    assert_eq!(seen, expected);
+}
+
 fn identity(id: &str) -> Identity {
     Identity {
         client_id: id.into(),

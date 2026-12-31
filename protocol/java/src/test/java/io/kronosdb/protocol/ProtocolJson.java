@@ -1260,6 +1260,18 @@ final class ProtocolJson {
                 subscriptionQueryFromJson(m.get("subscription")));
     }
 
+    static Object toJson(JoinSubscriptionQuery v) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("subscription", toJson(v.subscription()));
+        return m;
+    }
+
+    static JoinSubscriptionQuery joinSubscriptionQueryFromJson(Object j) {
+        Map<String, Object> m = Json.object(j);
+        return new JoinSubscriptionQuery(
+                subscriptionQueryFromJson(m.get("subscription")));
+    }
+
     static Object toJson(SubscriptionQueryPermits v) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("subscription_id", v.subscriptionId());
@@ -2055,6 +2067,22 @@ final class ProtocolJson {
                 subscriptionQueryFromJson(m.get("subscription")));
     }
 
+    static Object toJson(JoinSubscription v) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("bus", v.bus());
+        m.put("answering_client_id", v.answeringClientId());
+        m.put("subscription", toJson(v.subscription()));
+        return m;
+    }
+
+    static JoinSubscription joinSubscriptionFromJson(Object j) {
+        Map<String, Object> m = Json.object(j);
+        return new JoinSubscription(
+                Json.str(m.get("bus")),
+                Json.str(m.get("answering_client_id")),
+                subscriptionQueryFromJson(m.get("subscription")));
+    }
+
     static Object recordToJson(StoredRecord r) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("flags", Long.valueOf(r.flags()));
@@ -2134,6 +2162,7 @@ final class ProtocolJson {
             case QueryPermits v -> toJson(v);
             case OpenSubscriptionQuery v -> toJson(v);
             case HandleSubscriptionQuery v -> toJson(v);
+            case JoinSubscriptionQuery v -> toJson(v);
             case SubscriptionQueryPermits v -> toJson(v);
             case CancelSubscriptionQuery v -> toJson(v);
             case SubscriptionQueryHandled v -> toJson(v);
@@ -2177,6 +2206,7 @@ final class ProtocolJson {
             case ForwardCommand v -> toJson(v);
             case ForwardQuery v -> toJson(v);
             case RelaySubscription v -> toJson(v);
+            case JoinSubscription v -> toJson(v);
         };
     }
 
@@ -2251,6 +2281,7 @@ final class ProtocolJson {
             case "QueryPermits" -> queryPermitsFromJson(body);
             case "OpenSubscriptionQuery" -> openSubscriptionQueryFromJson(body);
             case "HandleSubscriptionQuery" -> handleSubscriptionQueryFromJson(body);
+            case "JoinSubscriptionQuery" -> joinSubscriptionQueryFromJson(body);
             case "SubscriptionQueryPermits" -> subscriptionQueryPermitsFromJson(body);
             case "CancelSubscriptionQuery" -> cancelSubscriptionQueryFromJson(body);
             case "SubscriptionQueryHandled" -> subscriptionQueryHandledFromJson(body);
@@ -2294,6 +2325,7 @@ final class ProtocolJson {
             case "ForwardCommand" -> forwardCommandFromJson(body);
             case "ForwardQuery" -> forwardQueryFromJson(body);
             case "RelaySubscription" -> relaySubscriptionFromJson(body);
+            case "JoinSubscription" -> joinSubscriptionFromJson(body);
             default -> throw new IllegalArgumentException("unknown frame " + name);
         };
     }

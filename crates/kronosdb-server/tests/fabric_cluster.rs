@@ -360,3 +360,250 @@ async fn a_handler_registered_before_a_leader_exists_is_routed_once_there_is_one
     assert!(text(&reply).starts_with("payload-"), "{reply:?}");
     drop(node_a);
 }
+
+/// A connection to `node` that asks for subscription queries every handler
+/// holds, as an application that runs as several instances does.
+async fn connect_sharing(node: &Node) -> Client {
+    drop(connect(node).await);
+    let options = ConnectOptions {
+        features: kronosdb_client::feature::SHARED_SUBSCRIPTION_QUERIES,
+        ..ConnectOptions::default()
+    };
+    Client::connect(&node.addr, &options).await.unwrap()
+}
+
+/// The subscription a handler stream is told of next: whether it is asked
+/// to answer it, and the subscription.
+async fn next_subscription(
+    handlers: &mut kronosdb_client::QueryHandlers,
+) -> (bool, kronosdb_client::IncomingSubscription) {
+    let next = async {
+        loop {
+            match handlers.next().await.unwrap().unwrap() {
+                QueryHandlerEvent::Subscription(sub) => return (true, sub),
+                QueryHandlerEvent::JoinSubscription(sub) => return (false, sub),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), next)
+        .await
+        .expect("the handler is told of the subscription")
+}
+
+async fn next_update(stream: &mut kronosdb_client::SubscriptionQueryStream) -> String {
+    match tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .expect("an update in time")
+        .unwrap()
+    {
+        Some(SubscriptionEvent::Update {
+            payload: Some(p), ..
+        }) => String::from_utf8_lossy(&p.data).to_string(),
+        other => panic!("expected an update, got {other:?}"),
+    }
+}
+
+/// The instances of an application are connected to different nodes. A
+/// subscription opened through one node is answered by the instance there,
+/// and held by the instance on the other node too: an update either of them
+/// sends reaches the subscriber, and the subscription outlives the instance
+/// that answered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_is_held_by_the_handlers_of_every_node() {
+    let port_a = free_port();
+    let port_b = free_port();
+    let peers = [(1u64, port_a), (2u64, port_b)];
+    let node_a = spawn_node(1, port_a, free_port(), &peers);
+    let node_b = spawn_node(2, port_b, free_port(), &peers);
+    wait_ready(&node_a).await;
+    wait_ready(&node_b).await;
+
+    let instance_a = connect_sharing(&node_a).await;
+    let instance_b = connect_sharing(&node_b).await;
+    let mut handlers_a = instance_a
+        .default_bus()
+        .query_handlers("instance-a", "fabric-test", 100)
+        .await
+        .unwrap();
+    handlers_a
+        .subscribe("FabricShared", "String")
+        .await
+        .unwrap();
+    let mut handlers_b = instance_b
+        .default_bus()
+        .query_handlers("instance-b", "fabric-test", 100)
+        .await
+        .unwrap();
+    handlers_b
+        .subscribe("FabricShared", "String")
+        .await
+        .unwrap();
+
+    // The subscriber is connected to node A.
+    let subscriber = connect(&node_a).await;
+    let mut query = Query::new("shared-sub", "FabricShared", payload(""));
+    query.client_id = "fabric-subscriber".into();
+    query.component_name = "fabric-test".into();
+    let mut stream = subscriber
+        .default_bus()
+        .subscription_query("shared-sub", &query, 64)
+        .await
+        .unwrap();
+
+    // The instance on the subscriber's node answers; the one on the other
+    // node is told as soon as its registration has replicated.
+    let (asked, on_a) = next_subscription(&mut handlers_a).await;
+    assert!(asked, "the handler on the subscriber's node answers");
+    on_a.initial(&Reply::ok("shared-sub", payload("initial-from-a")))
+        .await
+        .unwrap();
+    match stream.next().await.unwrap() {
+        Some(SubscriptionEvent::Initial(r)) => assert_eq!(text(&r), "initial-from-a"),
+        other => panic!("the initial result comes first, got {other:?}"),
+    }
+    let (asked, on_b) = next_subscription(&mut handlers_b).await;
+    assert!(!asked, "the handler on the other node only holds it");
+    assert_eq!(on_b.subscription_id, "shared-sub");
+
+    on_b.update(payload("update-from-b")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "update-from-b");
+    on_a.update(payload("update-from-a")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "update-from-a");
+
+    // The instance that answered stops. The one on the other node still
+    // holds the subscription.
+    drop(on_a);
+    drop(handlers_a);
+    drop(instance_a);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    on_b.update(payload("after-a-left")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "after-a-left");
+
+    // A new instance connects to node A: it is told of the subscription
+    // that was open before it came.
+    let instance_a2 = connect_sharing(&node_a).await;
+    let mut handlers_a2 = instance_a2
+        .default_bus()
+        .query_handlers("instance-a2", "fabric-test", 100)
+        .await
+        .unwrap();
+    handlers_a2
+        .subscribe("FabricShared", "String")
+        .await
+        .unwrap();
+    let (asked, on_a2) = next_subscription(&mut handlers_a2).await;
+    assert!(!asked);
+    on_a2.update(payload("update-from-a2")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "update-from-a2");
+
+    // The instance on node B ends the subscription: the subscriber hears
+    // it, and the instance on node A is told to stop.
+    on_b.complete().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(SubscriptionEvent::Complete)
+    );
+    let told = async {
+        loop {
+            if let QueryHandlerEvent::CancelSubscription(id) =
+                handlers_a2.next().await.unwrap().unwrap()
+            {
+                return id;
+            }
+        }
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), told)
+            .await
+            .unwrap(),
+        "shared-sub"
+    );
+}
+
+/// Nothing on the subscriber's node handles the query: an instance on
+/// another node answers, and every instance there holds the subscription.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_answered_on_another_node_is_held_by_every_handler_there() {
+    let port_a = free_port();
+    let port_b = free_port();
+    let peers = [(1u64, port_a), (2u64, port_b)];
+    let node_a = spawn_node(1, port_a, free_port(), &peers);
+    let node_b = spawn_node(2, port_b, free_port(), &peers);
+    wait_ready(&node_a).await;
+    wait_ready(&node_b).await;
+
+    let mut instances = Vec::new();
+    for id in ["instance-b1", "instance-b2"] {
+        let client = connect_sharing(&node_b).await;
+        let mut handlers = client
+            .default_bus()
+            .query_handlers(id, "fabric-test", 100)
+            .await
+            .unwrap();
+        handlers.subscribe("FabricAway", "String").await.unwrap();
+        instances.push((client, handlers));
+    }
+
+    // Through node A, which has no handler: retried until the
+    // registrations have replicated there.
+    let subscriber = connect(&node_a).await;
+    let mut stream = None;
+    for attempt in 0..150u32 {
+        let id = format!("away-sub-{attempt}");
+        let mut query = Query::new(id.clone(), "FabricAway", payload(""));
+        query.client_id = "fabric-subscriber".into();
+        query.component_name = "fabric-test".into();
+        if let Ok(mut opened) = subscriber
+            .default_bus()
+            .subscription_query(&id, &query, 64)
+            .await
+        {
+            // One nothing handles yet fails at once; one that was routed
+            // waits for its initial result.
+            if tokio::time::timeout(Duration::from_millis(500), opened.next())
+                .await
+                .is_err()
+            {
+                stream = Some(opened);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let mut stream = stream.expect("a subscription opens through node A");
+
+    let (mut first, mut second) = {
+        let mut instances = instances.into_iter();
+        (instances.next().unwrap(), instances.next().unwrap())
+    };
+    let (first_asked, in_first) = next_subscription(&mut first.1).await;
+    let (second_asked, in_second) = next_subscription(&mut second.1).await;
+    assert_ne!(first_asked, second_asked, "exactly one answers");
+    let (answering, holding) = if first_asked {
+        (&in_first, &in_second)
+    } else {
+        (&in_second, &in_first)
+    };
+    answering
+        .initial(&Reply::ok(
+            answering.subscription_id.clone(),
+            payload("initial"),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Some(SubscriptionEvent::Initial(_))
+    ));
+    holding.update(payload("from-the-other")).await.unwrap();
+    assert_eq!(next_update(&mut stream).await, "from-the-other");
+    answering
+        .update(payload("from-the-one-asked"))
+        .await
+        .unwrap();
+    assert_eq!(next_update(&mut stream).await, "from-the-one-asked");
+}

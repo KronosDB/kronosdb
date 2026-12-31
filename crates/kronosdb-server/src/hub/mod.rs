@@ -28,7 +28,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use kronosdb_eventstore::raft::cluster::ClusterManager;
@@ -81,6 +81,8 @@ pub struct Hub {
     peers: Arc<dyn Peers>,
     contexts: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     streams: AtomicU64,
+    /// Whether the task that keeps subscriptions held on other nodes runs.
+    keeping_legs: AtomicBool,
 }
 
 impl Hub {
@@ -124,6 +126,7 @@ impl Hub {
             peers,
             contexts,
             streams: AtomicU64::new(0),
+            keeping_legs: AtomicBool::new(false),
         })
     }
 

@@ -120,6 +120,7 @@ fn route(kind: u16, ctx: Ctx, stream: ServerStream) -> Option<Handled> {
         p::ForwardCommand::KIND => Box::pin(fabric::forward_command(ctx, stream)),
         p::ForwardQuery::KIND => Box::pin(fabric::forward_query(ctx, stream)),
         p::RelaySubscription::KIND => Box::pin(fabric::relay_subscription(ctx, stream)),
+        p::JoinSubscription::KIND => Box::pin(fabric::join_subscription(ctx, stream)),
         p::BindContext::KIND => Box::pin(bind(ctx, stream, Scope::Context)),
         p::BindBus::KIND => Box::pin(bind(ctx, stream, Scope::Bus)),
         p::Reauthenticate::KIND => Box::pin(reauthenticate(ctx, stream)),
@@ -152,10 +153,11 @@ impl Service for Native {
             let principal = authenticate(&deps.auth, h.credential_kind, h.credential, cert).await?;
             // Peers replicate frames of tens of megabytes; clients do not.
             let peer = principal.allows(Access::Peer, Scope::Global, "");
+            let features = h.features & deps.features;
             Ok(Accepted {
                 principal: format!("{}:{}", principal.source, principal.subject),
-                session: Arc::new(Session::new(principal)),
-                features: h.features & deps.features,
+                session: Arc::new(Session::new(principal).granted(features)),
+                features,
                 max_frame: peer.then_some(PEER_MAX_FRAME),
                 peer,
             })

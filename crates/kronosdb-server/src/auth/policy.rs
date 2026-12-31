@@ -64,7 +64,8 @@ pub fn demand(kind: u16) -> (Access, Scope) {
         | p::GetCursors::KIND
         | p::ForwardCommand::KIND
         | p::ForwardQuery::KIND
-        | p::RelaySubscription::KIND => (Access::Peer, Scope::Global),
+        | p::RelaySubscription::KIND
+        | p::JoinSubscription::KIND => (Access::Peer, Scope::Global),
         _ => (Access::Admin, Scope::Global),
     }
 }

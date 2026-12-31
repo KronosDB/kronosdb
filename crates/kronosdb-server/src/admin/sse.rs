@@ -111,6 +111,7 @@ fn fingerprint(state: &AdminState, topic: &str) -> u64 {
                 s.query_name.hash(&mut h);
                 s.bus.hash(&mut h);
                 s.handler_client_id.0.hash(&mut h);
+                s.handler_client_ids.hash(&mut h);
             }
         }
         "processors" => {

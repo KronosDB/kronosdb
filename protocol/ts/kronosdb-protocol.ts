@@ -4,7 +4,7 @@
 /** The protocol version this code speaks. */
 export const PROTOCOL_VERSION = 2;
 /** CRC32C of the schema source, for checking generated code is in sync. */
-export const SCHEMA_HASH = "5dcacfb3";
+export const SCHEMA_HASH = "4519573f";
 
 /** The peer sent bytes that violate the protocol. */
 export class ProtocolError extends Error {}
@@ -712,7 +712,8 @@ export type Hello = {
   version: number;
   /**
    * Feature bits the client would like to use. Bit 0 (`0x1`): appends that
-   * can be sent again.
+   * can be sent again. Bit 1 (`0x2`): subscription queries that every
+   * handler of their query holds.
    */
   features: bigint;
   /**
@@ -2310,6 +2311,26 @@ export function encodeHandleSubscriptionQuery(w: Writer, v: HandleSubscriptionQu
 }
 
 /**
+ * A subscription query another handler answers the initial result of. This
+ * handler holds it too: it may send it updates and end it, and is told of
+ * its permits and its cancel like the handler that was asked. Sent only on
+ * a connection granted feature bit 1, and not answered.
+ */
+export type JoinSubscriptionQuery = {
+  subscription: SubscriptionQuery;
+};
+
+export function decodeJoinSubscriptionQuery(r: Reader): JoinSubscriptionQuery {
+  return {
+    subscription: decodeSubscriptionQuery(r),
+  };
+}
+
+export function encodeJoinSubscriptionQuery(w: Writer, v: JoinSubscriptionQuery): void {
+  encodeSubscriptionQuery(w, v.subscription);
+}
+
+/**
  * The subscriber granted more updates.
  */
 export type SubscriptionQueryPermits = {
@@ -3428,6 +3449,36 @@ export function encodeRelaySubscription(w: Writer, v: RelaySubscription): void {
 }
 
 /**
+ * A subscription query for every handler of its query connected to this
+ * node, from the node its subscriber is connected to. `answering_client_id`
+ * is the handler here that answers the initial result, or empty when a
+ * handler elsewhere does. Answered with SubscriptionQueryEvent frames; the
+ * opening node grants update Permits and ends it with Cancel. It fails with
+ * `no_handler` when no handler here holds the subscription, or none any
+ * longer, which does not end the subscription for the others. Sent only on
+ * a connection granted feature bit 1.
+ */
+export type JoinSubscription = {
+  bus: string;
+  answeringClientId: string;
+  subscription: SubscriptionQuery;
+};
+
+export function decodeJoinSubscription(r: Reader): JoinSubscription {
+  return {
+    bus: readStr16(r),
+    answeringClientId: readStr16(r),
+    subscription: decodeSubscriptionQuery(r),
+  };
+}
+
+export function encodeJoinSubscription(w: Writer, v: JoinSubscription): void {
+  writeStr16(w, v.bus, "JoinSubscription.bus");
+  writeStr16(w, v.answeringClientId, "JoinSubscription.answering_client_id");
+  encodeSubscriptionQuery(w, v.subscription);
+}
+
+/**
  * One event record: `len u32 | flags u8 | body`, the stored layout without
  * its leading CRC. `flags` is 0 for an event (see `EventRecord`).
  */
@@ -3537,6 +3588,7 @@ export const FrameKind = {
   QueryPermits: 0x8304,
   OpenSubscriptionQuery: 0x0306,
   HandleSubscriptionQuery: 0x8305,
+  JoinSubscriptionQuery: 0x8309,
   SubscriptionQueryPermits: 0x8306,
   CancelSubscriptionQuery: 0x8307,
   SubscriptionQueryHandled: 0x0307,
@@ -3580,6 +3632,7 @@ export const FrameKind = {
   ForwardCommand: 0x1200,
   ForwardQuery: 0x1201,
   RelaySubscription: 0x1202,
+  JoinSubscription: 0x1203,
 } as const;
 
 /** Every frame this version knows, discriminated by `name`. */
@@ -3649,6 +3702,7 @@ export type Frame =
   | { name: "QueryPermits"; body: QueryPermits }
   | { name: "OpenSubscriptionQuery"; body: OpenSubscriptionQuery }
   | { name: "HandleSubscriptionQuery"; body: HandleSubscriptionQuery }
+  | { name: "JoinSubscriptionQuery"; body: JoinSubscriptionQuery }
   | { name: "SubscriptionQueryPermits"; body: SubscriptionQueryPermits }
   | { name: "CancelSubscriptionQuery"; body: CancelSubscriptionQuery }
   | { name: "SubscriptionQueryHandled"; body: SubscriptionQueryHandled }
@@ -3692,6 +3746,7 @@ export type Frame =
   | { name: "ForwardCommand"; body: ForwardCommand }
   | { name: "ForwardQuery"; body: ForwardQuery }
   | { name: "RelaySubscription"; body: RelaySubscription }
+  | { name: "JoinSubscription"; body: JoinSubscription }
   ;
 
 /**
@@ -3766,6 +3821,7 @@ export function decodeFrameBody(kind: number, r: Reader): Frame | undefined {
     case 0x8304: return { name: "QueryPermits", body: decodeQueryPermits(r) };
     case 0x0306: return { name: "OpenSubscriptionQuery", body: decodeOpenSubscriptionQuery(r) };
     case 0x8305: return { name: "HandleSubscriptionQuery", body: decodeHandleSubscriptionQuery(r) };
+    case 0x8309: return { name: "JoinSubscriptionQuery", body: decodeJoinSubscriptionQuery(r) };
     case 0x8306: return { name: "SubscriptionQueryPermits", body: decodeSubscriptionQueryPermits(r) };
     case 0x8307: return { name: "CancelSubscriptionQuery", body: decodeCancelSubscriptionQuery(r) };
     case 0x0307: return { name: "SubscriptionQueryHandled", body: decodeSubscriptionQueryHandled(r) };
@@ -3809,6 +3865,7 @@ export function decodeFrameBody(kind: number, r: Reader): Frame | undefined {
     case 0x1200: return { name: "ForwardCommand", body: decodeForwardCommand(r) };
     case 0x1201: return { name: "ForwardQuery", body: decodeForwardQuery(r) };
     case 0x1202: return { name: "RelaySubscription", body: decodeRelaySubscription(r) };
+    case 0x1203: return { name: "JoinSubscription", body: decodeJoinSubscription(r) };
     default: return undefined;
   }
 }
@@ -3886,6 +3943,7 @@ export function encodeFrame(w: Writer, stream: number, flags: number, frame: Fra
     case "QueryPermits": encodeQueryPermits(w, frame.body); break;
     case "OpenSubscriptionQuery": encodeOpenSubscriptionQuery(w, frame.body); break;
     case "HandleSubscriptionQuery": encodeHandleSubscriptionQuery(w, frame.body); break;
+    case "JoinSubscriptionQuery": encodeJoinSubscriptionQuery(w, frame.body); break;
     case "SubscriptionQueryPermits": encodeSubscriptionQueryPermits(w, frame.body); break;
     case "CancelSubscriptionQuery": encodeCancelSubscriptionQuery(w, frame.body); break;
     case "SubscriptionQueryHandled": encodeSubscriptionQueryHandled(w, frame.body); break;
@@ -3929,6 +3987,7 @@ export function encodeFrame(w: Writer, stream: number, flags: number, frame: Fra
     case "ForwardCommand": encodeForwardCommand(w, frame.body); break;
     case "ForwardQuery": encodeForwardQuery(w, frame.body); break;
     case "RelaySubscription": encodeRelaySubscription(w, frame.body); break;
+    case "JoinSubscription": encodeJoinSubscription(w, frame.body); break;
   }
   w.view.setUint32(start, w.pos - start - 4, true);
 }

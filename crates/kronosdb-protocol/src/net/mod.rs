@@ -39,6 +39,11 @@ pub mod feature {
     /// positions its events already have. A client granted this may send an
     /// append again when it could not learn the outcome of the first.
     pub const RETRY_SAFE_APPENDS: u64 = 1 << 0;
+    /// A subscription query is held by every handler of its query, not only
+    /// by the one asked for its initial result. A client granted this is
+    /// sent JoinSubscriptionQuery on its query handler streams, and a peer
+    /// JoinSubscription.
+    pub const SHARED_SUBSCRIPTION_QUERIES: u64 = 1 << 1;
 }
 
 /// A whole received frame, header included, sharing the read buffer.

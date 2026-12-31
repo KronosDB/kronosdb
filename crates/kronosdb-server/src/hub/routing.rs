@@ -231,6 +231,11 @@ impl Router {
         }
     }
 
+    /// The replicated table the routes are read from.
+    pub fn table(&self) -> Arc<HandlerRoutingTable> {
+        Arc::clone(&self.table)
+    }
+
     pub fn query(&self, bus: &str, message_type: &str, point_to_point: bool) -> QueryFanout {
         let rows = self.table.lookup(bus, HandlerKind::Query, message_type);
         query_fanout(

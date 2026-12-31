@@ -142,7 +142,8 @@ frame Hello = 0x0001 {
   /// Highest protocol version the client speaks.
   version: u16
   /// Feature bits the client would like to use. Bit 0 (`0x1`): appends that
-  /// can be sent again.
+  /// can be sent again. Bit 1 (`0x2`): subscription queries that every
+  /// handler of their query holds.
   features: u64
   /// Stored record layout the client decodes. Version 2 knows layout 3.
   record_format: u8
@@ -667,6 +668,14 @@ frame HandleSubscriptionQuery = 0x8305 {
   subscription: SubscriptionQuery
 }
 
+/// A subscription query another handler answers the initial result of. This
+/// handler holds it too: it may send it updates and end it, and is told of
+/// its permits and its cancel like the handler that was asked. Sent only on
+/// a connection granted feature bit 1, and not answered.
+frame JoinSubscriptionQuery = 0x8309 {
+  subscription: SubscriptionQuery
+}
+
 /// The subscriber granted more updates.
 frame SubscriptionQueryPermits = 0x8306 {
   subscription_id: str16
@@ -1035,5 +1044,19 @@ frame ForwardQuery = 0x1201 {
 frame RelaySubscription = 0x1202 {
   bus: str16
   target_client_id: str16
+  subscription: SubscriptionQuery
+}
+
+/// A subscription query for every handler of its query connected to this
+/// node, from the node its subscriber is connected to. `answering_client_id`
+/// is the handler here that answers the initial result, or empty when a
+/// handler elsewhere does. Answered with SubscriptionQueryEvent frames; the
+/// opening node grants update Permits and ends it with Cancel. It fails with
+/// `no_handler` when no handler here holds the subscription, or none any
+/// longer, which does not end the subscription for the others. Sent only on
+/// a connection granted feature bit 1.
+frame JoinSubscription = 0x1203 {
+  bus: str16
+  answering_client_id: str16
   subscription: SubscriptionQuery
 }
