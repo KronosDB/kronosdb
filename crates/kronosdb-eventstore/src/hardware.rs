@@ -501,7 +501,7 @@ pub fn parse_cpu_max(text: &str) -> Option<f64> {
     let mut parts = text.split_whitespace();
     let quota = parts.next()?.parse::<f64>().ok()?;
     let period = parts.next()?.parse::<f64>().ok()?;
-    (quota > 0.0 && period > 0.0).then(|| quota / period)
+    (quota > 0.0 && period > 0.0).then_some(quota / period)
 }
 
 /// cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us`; a quota of -1 is
@@ -509,7 +509,7 @@ pub fn parse_cpu_max(text: &str) -> Option<f64> {
 pub fn parse_cfs(quota: &str, period: &str) -> Option<f64> {
     let quota = quota.trim().parse::<f64>().ok()?;
     let period = period.trim().parse::<f64>().ok()?;
-    (quota > 0.0 && period > 0.0).then(|| quota / period)
+    (quota > 0.0 && period > 0.0).then_some(quota / period)
 }
 
 /// The cgroup v2 directory of this process, from `/proc/self/cgroup`'s
