@@ -99,7 +99,10 @@ impl Hub {
                 self.end_command_stream(&bus, &client.0, Which::OpenedBefore(since));
                 self.end_query_stream(&bus, &client.0, Which::OpenedBefore(since));
             }
-            bus.engine.remove_subscriber(client);
+            // The handlers that held them are told to stop.
+            for subscription in bus.engine.remove_subscriber(client) {
+                bus.subscription_over(&subscription, None);
+            }
         }
     }
 }

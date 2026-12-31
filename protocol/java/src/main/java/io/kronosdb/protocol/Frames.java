@@ -14,7 +14,7 @@ public final class Frames {
     public static final int PROTOCOL_VERSION = 2;
 
     /** CRC32C of the schema source, for checking generated code is in sync. */
-    public static final String SCHEMA_HASH = "5dcacfb3";
+    public static final String SCHEMA_HASH = "4519573f";
 
     /** Bytes every connection starts with, before the client's Hello. Do not modify. */
     public static final byte[] PREFACE = "KRONOSDB".getBytes(StandardCharsets.US_ASCII);
@@ -136,6 +136,7 @@ public final class Frames {
             case 0x8304 -> QueryPermits.decode(r);
             case 0x0306 -> OpenSubscriptionQuery.decode(r);
             case 0x8305 -> HandleSubscriptionQuery.decode(r);
+            case 0x8309 -> JoinSubscriptionQuery.decode(r);
             case 0x8306 -> SubscriptionQueryPermits.decode(r);
             case 0x8307 -> CancelSubscriptionQuery.decode(r);
             case 0x0307 -> SubscriptionQueryHandled.decode(r);
@@ -179,6 +180,7 @@ public final class Frames {
             case 0x1200 -> ForwardCommand.decode(r);
             case 0x1201 -> ForwardQuery.decode(r);
             case 0x1202 -> RelaySubscription.decode(r);
+            case 0x1203 -> JoinSubscription.decode(r);
             default -> null;
         };
     }

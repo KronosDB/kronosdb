@@ -807,7 +807,9 @@ impl IncomingQuery {
     }
 }
 
-/// A subscription query to answer: an initial result, updates, an end.
+/// A subscription query to answer: an initial result, updates, an end. One
+/// that came as [`QueryHandlerEvent::JoinSubscription`] is another
+/// handler's to answer: this one sends it updates and may end it.
 pub struct IncomingSubscription {
     pub subscription_id: String,
     pub query: Query,
@@ -880,6 +882,11 @@ impl IncomingSubscription {
 pub enum QueryHandlerEvent {
     Query(IncomingQuery),
     Subscription(IncomingSubscription),
+    /// A subscription query another handler answers the initial result of.
+    /// This handler holds it too: it may send it updates and end it. Only
+    /// on a connection that asked for
+    /// [`SHARED_SUBSCRIPTION_QUERIES`](kronosdb_protocol::net::feature::SHARED_SUBSCRIPTION_QUERIES).
+    JoinSubscription(IncomingSubscription),
     /// The dispatcher gave up on this query; stop working on it.
     CancelQuery(String),
     /// The subscriber went away.
@@ -954,6 +961,14 @@ impl QueryHandlers {
                         writer: writer(),
                     })
                 }
+                p::Frame::JoinSubscriptionQuery(h) => {
+                    QueryHandlerEvent::JoinSubscription(IncomingSubscription {
+                        subscription_id: h.subscription.subscription_id.to_string(),
+                        query: Message::from_query(&frame, &h.subscription.query),
+                        permits: h.subscription.permits,
+                        writer: writer(),
+                    })
+                }
                 p::Frame::CancelQuery(c) => {
                     QueryHandlerEvent::CancelQuery(c.request_id.to_string())
                 }
@@ -979,6 +994,7 @@ fn is_query_handler_event(kind: u16) -> bool {
     [
         p::HandleQuery::KIND,
         p::HandleSubscriptionQuery::KIND,
+        p::JoinSubscriptionQuery::KIND,
         p::CancelQuery::KIND,
         p::CancelSubscriptionQuery::KIND,
         p::SubscriptionQueryPermits::KIND,

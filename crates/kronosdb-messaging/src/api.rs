@@ -1,10 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::command::{Command, CommandError, CommandResult, PendingCommand};
 use crate::query::{PendingQuery, Query, QueryError};
-use crate::subscription::{SubscriptionError, SubscriptionQuery, SubscriptionUpdate};
+use crate::subscription::{
+    Answer, Ended, Granted, Left, SubscriptionError, SubscriptionQuery, SubscriptionUpdate,
+    WhenUnheld,
+};
 use crate::types::{ClientId, ComponentName};
 
 /// Boxed future returned by [`CommandDispatcher::dispatch_command_wait`].
@@ -158,23 +162,50 @@ pub trait SubscriptionQueryDispatcher: Send + Sync {
         target: &ClientId,
     ) -> Result<(PendingQuery, mpsc::Receiver<SubscriptionUpdate>), SubscriptionError>;
 
+    /// Opens a subscription whose initial result `answer` gives, and says
+    /// what becomes of it when no handler holds it any more.
+    fn subscribe_with(
+        &self,
+        query: SubscriptionQuery,
+        answer: Answer<'_>,
+        when_unheld: WhenUnheld,
+    ) -> Result<(PendingQuery, mpsc::Receiver<SubscriptionUpdate>), SubscriptionError>;
+
+    /// `handler` holds the subscription too: it may send it updates and end
+    /// it. False when it already does or the subscription is over.
+    fn join_subscription(&self, subscription_id: &str, handler: &ClientId) -> bool;
+
+    /// `handler` now handles `query_name`: it holds every open subscription
+    /// of that query. Returns the ones it did not hold yet.
+    fn join_subscriptions(
+        &self,
+        query_name: &str,
+        handler: &ClientId,
+    ) -> Vec<Arc<SubscriptionQuery>>;
+
+    /// The subscription's initial result has come.
+    fn subscription_answered(&self, subscription_id: &str);
+
     /// Sends an update from a handler to a subscription query subscriber.
-    fn send_update(&self, subscription_id: &str, update: SubscriptionUpdate);
+    /// Returns the subscription when the update ended it.
+    fn send_update(&self, subscription_id: &str, update: SubscriptionUpdate) -> Option<Ended>;
 
     /// Grants additional update permits to a subscription (FlowControl refill).
-    fn grant_subscription_permits(&self, subscription_id: &str, permits: i64);
+    fn grant_subscription_permits(&self, subscription_id: &str, permits: i64) -> Granted;
 
     /// Completes a subscription query (no more updates).
     fn complete_subscription(&self, subscription_id: &str);
 
     /// Cancels a subscription query (subscriber no longer interested).
-    /// Returns the handler's client id if the subscription existed, so the
-    /// caller can notify that handler to stop emitting updates.
-    fn cancel_subscription(&self, subscription_id: &str) -> Option<ClientId>;
+    /// Returns the handlers that held it, so the caller can tell them to
+    /// stop emitting updates.
+    fn cancel_subscription(&self, subscription_id: &str) -> Vec<ClientId>;
 
-    /// Ends the subscriptions `handler` serves with the handler-lost error,
-    /// for a handler whose stream is gone.
-    fn fail_handler_subscriptions(&self, handler: &ClientId);
+    /// `handler` no longer holds subscriptions: all of them when its stream
+    /// is gone, those of `query_name` when it stopped handling that query.
+    /// A subscription no other handler holds ends with the handler-lost
+    /// error.
+    fn subscription_handler_left(&self, handler: &ClientId, query_name: Option<&str>) -> Left;
 }
 
 /// Combined messaging platform interface.

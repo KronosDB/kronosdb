@@ -10,7 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use kronosdb_eventstore::context::ContextManager;
 use kronosdb_eventstore::raft::cluster::{ClusterConfig, ClusterManager, NodeType, PeerConfig};
-use kronosdb_eventstore::raft::handler_registry::{HandlerKind, HandlerRegistration};
+use kronosdb_eventstore::raft::handler_registry::{
+    HandlerKind, HandlerRegistration, HandlerRoutingTable,
+};
 use kronosdb_eventstore::raft::types::default_raft_config;
 use kronosdb_eventstore::replication::peer::PeerTransportConfig;
 use kronosdb_messaging::client::ClientRegistry;
@@ -27,6 +29,9 @@ struct Fixture {
     hub: Arc<Hub>,
     /// The routing table the hub's writes land in.
     table: Arc<FakeTable>,
+    /// The replicated routing table the hub routes by. Nothing writes to it
+    /// here but a test that wants handlers on other nodes.
+    routing: Arc<HandlerRoutingTable>,
     _dir: tempfile::TempDir,
 }
 
@@ -35,6 +40,10 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(command_timeout: Duration) -> Fixture {
+    fixture_among(command_timeout, Arc::new(peers::NoPeers))
+}
+
+fn fixture_among(command_timeout: Duration, peers: Arc<dyn Peers>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let contexts = Arc::new(ContextManager::new(dir.path(), 1 << 20).unwrap());
     let cluster = Arc::new(ClusterManager::new(
@@ -68,12 +77,13 @@ fn fixture_with(command_timeout: Duration) -> Fixture {
         },
         &cluster,
         table.clone(),
-        Arc::new(peers::NoPeers),
+        peers,
         Arc::new(|| vec!["default".to_string()]),
     );
     Fixture {
         hub,
         table,
+        routing: cluster.handler_routing(),
         _dir: dir,
     }
 }
@@ -1222,4 +1232,716 @@ async fn a_registration_the_control_plane_cannot_take_yet_is_written_when_it_can
         &[row("default", HandlerKind::Command, "Other", "h1")],
     )
     .await;
+}
+
+// ── Every handler of a query holds its subscriptions ───────────────────
+
+/// A query handler stream of `id` that handles "Watch". `joins` is what a
+/// connection granted the feature says.
+fn watch_handler(
+    f: &Fixture,
+    bus: &Arc<Bus>,
+    id: &str,
+    joins: bool,
+) -> (
+    handlers::QueryHandlers,
+    tokio::sync::mpsc::Receiver<ToQueryHandler>,
+) {
+    let (mut handlers, queue) = f.hub.open_query_handlers(Arc::clone(bus), who(id));
+    if joins {
+        handlers.joins_subscriptions();
+    }
+    assert!(handlers.subscribe("Watch").is_empty());
+    handlers.grant(10);
+    (handlers, queue)
+}
+
+fn nothing_for<T>(queue: &mut tokio::sync::mpsc::Receiver<T>) -> bool {
+    queue.try_recv().is_err()
+}
+
+async fn next_event(feed: &mut SubscriptionFeed) -> SubscriptionEvent {
+    tokio::time::timeout(Duration::from_secs(5), feed.next())
+        .await
+        .expect("an event in time")
+        .expect("an open subscription")
+        .expect("no fault")
+}
+
+fn text_of(event: &SubscriptionEvent) -> String {
+    match event {
+        SubscriptionEvent::Update(update) => {
+            String::from_utf8_lossy(&update.payload.as_ref().unwrap().data).to_string()
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn every_handler_of_the_query_holds_a_subscription_and_may_send_it_updates() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+
+    // One is asked for the initial result, the other only told.
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::Subscription(asked) if asked.subscription_id == "s1"
+    ));
+    assert!(matches!(
+        recv(&mut q2).await,
+        ToQueryHandler::JoinSubscription(told) if told.subscription_id == "s1"
+    ));
+    // Being told costs no permit: there is nothing to answer.
+    let stats = bus.engine.subscription_stats();
+    assert_eq!(stats[0].handler_client_id, ClientId("h1".into()));
+    assert_eq!(stats[0].handler_client_ids.len(), 2);
+
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    h2.subscription_event("s1", update("s1", "from h2"));
+    h1.subscription_event("s1", update("s1", "from h1"));
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Initial(_)
+    ));
+    assert_eq!(text_of(&next_event(&mut feed).await), "from h2");
+    assert_eq!(text_of(&next_event(&mut feed).await), "from h1");
+
+    // Both hear of the subscriber's permits.
+    feed.grant(3);
+    for queue in [&mut q1, &mut q2] {
+        assert!(matches!(
+            recv(queue).await,
+            ToQueryHandler::SubscriptionPermits { permits: 3, .. }
+        ));
+    }
+
+    // Either may end it, and the other is told to stop.
+    h2.subscription_event("s1", SubscriptionEvent::Complete);
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Complete
+    ));
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::CancelSubscription { subscription_id } if subscription_id == "s1"
+    ));
+    assert!(nothing_for(&mut q2), "the one that ended it knows");
+    assert!(bus.engine.subscription_stats().is_empty());
+    assert!(bus.homes.is_empty() && bus.initials.is_empty());
+}
+
+#[tokio::test]
+async fn a_handler_stream_that_did_not_ask_is_not_given_subscriptions_to_hold() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (_h1, mut q1) = watch_handler(&f, &bus, "h1", false);
+    let (_h2, mut q2) = watch_handler(&f, &bus, "h2", false);
+    let _feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::Subscription(_)
+    ));
+    // A client that does not know the frame would take it for a violation.
+    assert!(nothing_for(&mut q2));
+    assert_eq!(
+        bus.engine.subscription_stats()[0].handler_client_ids,
+        vec![ClientId("h1".into())]
+    );
+}
+
+#[tokio::test]
+async fn an_update_sent_before_the_initial_result_waits_for_it() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (h2, _q2) = watch_handler(&f, &bus, "h2", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+
+    // The other handler is faster than the one working on the initial result.
+    h2.subscription_event("s1", update("s1", "early"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), feed.next())
+            .await
+            .is_err(),
+        "an update ahead of the initial result would be lost to the older state it brings"
+    );
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Initial(_)
+    ));
+    assert_eq!(text_of(&next_event(&mut feed).await), "early");
+}
+
+#[tokio::test]
+async fn a_handler_that_starts_later_holds_the_subscriptions_that_are_open() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    let _ = next_event(&mut feed).await;
+
+    // Another instance of the application starts.
+    let (mut late, _late_queue) = f.hub.open_query_handlers(Arc::clone(&bus), who("h2"));
+    late.joins_subscriptions();
+    assert!(late.subscribe("Other").is_empty());
+    let open = late.subscribe("Watch");
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subscription_id, "s1");
+    assert!(late.subscribe("Watch").is_empty(), "told once");
+
+    late.subscription_event("s1", update("s1", "from the late one"));
+    assert_eq!(text_of(&next_event(&mut feed).await), "from the late one");
+}
+
+#[tokio::test]
+async fn a_subscription_outlives_the_handler_that_answered_it() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+    let _ = recv(&mut q2).await;
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    let _ = next_event(&mut feed).await;
+
+    // The instance that answered goes; the other still holds it.
+    drop(h1);
+    h2.subscription_event("s1", update("s1", "still here"));
+    assert_eq!(text_of(&next_event(&mut feed).await), "still here");
+    assert!(nothing_for(&mut q2));
+
+    // The last one goes: nobody can send an update any more.
+    drop(h2);
+    match next_event(&mut feed).await {
+        SubscriptionEvent::Failed { error_code, .. } => assert_eq!(error_code, "KRONOSDB-4006"),
+        other => panic!("expected the loss, got {other:?}"),
+    }
+    assert!(bus.engine.subscription_stats().is_empty());
+}
+
+#[tokio::test]
+async fn losing_the_handler_that_owes_the_initial_result_ends_the_subscription() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (_h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+    let _ = recv(&mut q2).await;
+
+    drop(h1);
+    match next_event(&mut feed).await {
+        SubscriptionEvent::Failed { error_code, .. } => assert_eq!(error_code, "KRONOSDB-4006"),
+        other => panic!("expected the loss, got {other:?}"),
+    }
+    // The other handler holds nothing it could only send into the void.
+    assert!(matches!(
+        recv(&mut q2).await,
+        ToQueryHandler::CancelSubscription { subscription_id } if subscription_id == "s1"
+    ));
+}
+
+#[tokio::test]
+async fn a_subscriber_that_leaves_tells_every_handler_that_held_its_subscription() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (_h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (_h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+    let _ = recv(&mut q2).await;
+    drop(feed);
+    for queue in [&mut q1, &mut q2] {
+        assert!(matches!(
+            recv(queue).await,
+            ToQueryHandler::CancelSubscription { subscription_id } if subscription_id == "s1"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_handler_that_stops_handling_the_query_no_longer_holds_its_subscriptions() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (mut h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let mut feed = f
+        .hub
+        .open_subscription(&bus, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    let _ = recv(&mut q1).await;
+    let _ = recv(&mut q2).await;
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    let _ = next_event(&mut feed).await;
+
+    h2.unsubscribe("Watch");
+    assert!(matches!(
+        recv(&mut q2).await,
+        ToQueryHandler::CancelSubscription { subscription_id } if subscription_id == "s1"
+    ));
+    assert_eq!(
+        bus.engine.subscription_stats()[0].handler_client_ids,
+        vec![ClientId("h1".into())]
+    );
+}
+
+// ── Subscriptions held by handlers of other nodes ──────────────────────
+
+/// What a node was asked to hold, with the test's end of the relay.
+struct AskedNode {
+    node: u64,
+    answering: Option<String>,
+    events: tokio::sync::mpsc::Sender<Result<SubscriptionEvent, Fault>>,
+    permits: tokio::sync::mpsc::UnboundedReceiver<u64>,
+}
+
+/// Other nodes as a test drives them: every node asked to hold a
+/// subscription arrives on `asked`, except those in `refusing`, which say
+/// none of their handlers holds it.
+struct FakePeers {
+    asked: tokio::sync::mpsc::UnboundedSender<AskedNode>,
+    refusing: parking_lot::Mutex<Vec<u64>>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl Peers for FakePeers {
+    fn forward_command<'a>(
+        &'a self,
+        node: u64,
+        _bus: &'a str,
+        _target_client_id: String,
+        _command: Command,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<CommandResult, Fault>> {
+        Box::pin(async move { Err(Fault::unavailable(format!("no route to node {node}"))) })
+    }
+
+    fn forward_query<'a>(
+        &'a self,
+        _leg: QueryLeg<'a>,
+        _sink: tokio::sync::mpsc::Sender<Result<QueryResult, Fault>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn join_subscription<'a>(
+        &'a self,
+        node: u64,
+        _bus: &'a str,
+        answering: Option<String>,
+        _subscription: SubscriptionQuery,
+    ) -> BoxFuture<'a, Result<RemoteFeed, Fault>> {
+        Box::pin(async move {
+            if self.refusing.lock().contains(&node) {
+                self.refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Fault::new(FaultKind::NoHandler, "no handler holds it"));
+            }
+            let (events_tx, events) = tokio::sync::mpsc::channel(16);
+            let (permits, permits_rx) = tokio::sync::mpsc::unbounded_channel();
+            let _ = self.asked.send(AskedNode {
+                node,
+                answering,
+                events: events_tx,
+                permits: permits_rx,
+            });
+            Ok(RemoteFeed { events, permits })
+        })
+    }
+}
+
+struct Cluster {
+    f: Fixture,
+    peers: Arc<FakePeers>,
+    asked: tokio::sync::mpsc::UnboundedReceiver<AskedNode>,
+}
+
+fn cluster() -> Cluster {
+    let (asked_tx, asked) = tokio::sync::mpsc::unbounded_channel();
+    let peers = Arc::new(FakePeers {
+        asked: asked_tx,
+        refusing: parking_lot::Mutex::new(Vec::new()),
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    Cluster {
+        f: fixture_among(Duration::from_secs(5), peers.clone()),
+        peers,
+        asked,
+    }
+}
+
+impl Cluster {
+    /// A handler of "Watch" connected to `node`, as the replicated table
+    /// says it.
+    fn handler_on(&self, node: u64, client: &str) {
+        self.f.routing.apply_register(HandlerRegistration {
+            bus: "default".into(),
+            kind: HandlerKind::Query,
+            message_type: "Watch".into(),
+            client_id: client.into(),
+            node_id: node,
+            load_factor: 100,
+        });
+    }
+
+    async fn asked(&mut self) -> AskedNode {
+        tokio::time::timeout(Duration::from_secs(10), self.asked.recv())
+            .await
+            .expect("a node is asked in time")
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_handlers_of_other_nodes_hold_a_subscription_too() {
+    let mut c = cluster();
+    let bus = c.f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&c.f, &bus, "h1", true);
+    c.handler_on(1, "h1");
+    c.handler_on(2, "r1");
+    c.handler_on(2, "r2");
+    let mut feed =
+        c.f.hub
+            .open_subscription(&bus, subscription("s1", "Watch"))
+            .await
+            .unwrap();
+    // A handler here answers; the other node is asked once, for all of its
+    // handlers, to hold it.
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::Subscription(_)
+    ));
+    let mut node = c.asked().await;
+    assert_eq!((node.node, node.answering.clone()), (2, None));
+
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    node.events
+        .send(Ok(update("s1", "from node 2")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Initial(_)
+    ));
+    assert_eq!(text_of(&next_event(&mut feed).await), "from node 2");
+
+    // The subscriber's permits go there as well.
+    feed.grant(7);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), node.permits.recv())
+            .await
+            .unwrap(),
+        Some(7)
+    );
+
+    // A handler there ends it: the handler here is told to stop.
+    node.events
+        .send(Ok(SubscriptionEvent::Complete))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Complete
+    ));
+    loop {
+        if let ToQueryHandler::CancelSubscription { subscription_id } = recv(&mut q1).await {
+            assert_eq!(subscription_id, "s1");
+            break;
+        }
+    }
+    assert!(bus.homes.is_empty());
+}
+
+#[tokio::test]
+async fn a_subscription_nothing_here_handles_is_answered_on_another_node() {
+    let mut c = cluster();
+    let bus = c.f.hub.bus("default");
+    c.handler_on(2, "r1");
+    c.handler_on(3, "r3");
+    let opening = {
+        let hub = Arc::clone(&c.f.hub);
+        let bus = Arc::clone(&bus);
+        tokio::spawn(async move {
+            hub.open_subscription(&bus, subscription("s1", "Watch"))
+                .await
+        })
+    };
+    let first = c.asked().await;
+    let second = c.asked().await;
+    let mut feed = opening.await.unwrap().unwrap();
+    // One node's handler answers, the other node's handlers only hold it.
+    let (answering, holding) = if first.answering.is_some() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(answering.answering.is_some() && holding.answering.is_none());
+    assert_ne!(answering.node, holding.node);
+
+    holding
+        .events
+        .send(Ok(update("s1", "early")))
+        .await
+        .unwrap();
+    answering
+        .events
+        .send(Ok(SubscriptionEvent::Initial(query_result(
+            "s1", "initial",
+        ))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut feed).await,
+        SubscriptionEvent::Initial(_)
+    ));
+    assert_eq!(text_of(&next_event(&mut feed).await), "early");
+
+    // The node that answered goes; the other still holds it.
+    drop(answering);
+    holding
+        .events
+        .send(Ok(update("s1", "later")))
+        .await
+        .unwrap();
+    assert_eq!(text_of(&next_event(&mut feed).await), "later");
+
+    // Nobody holds it any more.
+    drop(holding);
+    match next_event(&mut feed).await {
+        SubscriptionEvent::Failed { error_code, .. } => assert_eq!(error_code, "KRONOSDB-4006"),
+        other => panic!("expected the loss, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn losing_the_node_that_owes_the_initial_result_ends_the_subscription() {
+    let mut c = cluster();
+    let bus = c.f.hub.bus("default");
+    c.handler_on(2, "r1");
+    let opening = {
+        let hub = Arc::clone(&c.f.hub);
+        let bus = Arc::clone(&bus);
+        tokio::spawn(async move {
+            hub.open_subscription(&bus, subscription("s1", "Watch"))
+                .await
+        })
+    };
+    let answering = c.asked().await;
+    let mut feed = opening.await.unwrap().unwrap();
+    answering
+        .events
+        .send(Err(Fault::unavailable("the node is gone")))
+        .await
+        .unwrap();
+    match next_event(&mut feed).await {
+        SubscriptionEvent::Failed { error_code, .. } => assert_eq!(error_code, "KRONOSDB-4006"),
+        other => panic!("expected the loss, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_gets_a_handler_later_is_asked_to_hold_what_is_open() {
+    let mut c = cluster();
+    let bus = c.f.hub.bus("default");
+    let (_h1, mut q1) = watch_handler(&c.f, &bus, "h1", true);
+    c.handler_on(1, "h1");
+    let _feed =
+        c.f.hub
+            .open_subscription(&bus, subscription("s1", "Watch"))
+            .await
+            .unwrap();
+    let _ = recv(&mut q1).await;
+    assert!(c.asked.try_recv().is_err(), "nobody else handles it yet");
+
+    // An instance connects to another node.
+    c.handler_on(3, "r3");
+    let node = c.asked().await;
+    assert_eq!((node.node, node.answering.clone()), (3, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_was_lost_is_asked_again_and_one_that_refused_only_when_handlers_change() {
+    let mut c = cluster();
+    let bus = c.f.hub.bus("default");
+    let (_h1, mut q1) = watch_handler(&c.f, &bus, "h1", true);
+    c.handler_on(1, "h1");
+    c.handler_on(2, "r1");
+    c.handler_on(3, "old");
+    // Node 3's handlers are of a client that holds no subscriptions it is
+    // not asked to answer.
+    c.peers.refusing.lock().push(3);
+    let mut feed =
+        c.f.hub
+            .open_subscription(&bus, subscription("s1", "Watch"))
+            .await
+            .unwrap();
+    let _ = recv(&mut q1).await;
+    let node = c.asked().await;
+    assert_eq!(node.node, 2);
+
+    // The connection to node 2 breaks. The subscription goes on with the
+    // handler here, and node 2 is asked again.
+    node.events
+        .send(Err(Fault::unavailable("connection reset")))
+        .await
+        .unwrap();
+    let again = c.asked().await;
+    assert_eq!(again.node, 2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), feed.next())
+            .await
+            .is_err(),
+        "the subscription is still open"
+    );
+    // Node 3 said no once, and is not asked on every round.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        c.peers.refused.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    // Its handlers change: it may hold the subscription now.
+    c.peers.refusing.lock().clear();
+    c.handler_on(3, "new");
+    let node = c.asked().await;
+    assert_eq!(node.node, 3);
+}
+
+// ── This node's share of another node's subscription ───────────────────
+
+#[tokio::test]
+async fn a_share_of_another_nodes_subscription_is_held_by_the_handlers_here() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", true);
+    let (_old, mut old_queue) = watch_handler(&f, &bus, "old", false);
+    let mut share = f
+        .hub
+        .open_subscription_share(&bus, None, subscription("s1", "Watch"))
+        .await
+        .unwrap();
+    // Nobody here answers: the handlers that take it are only told.
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::JoinSubscription(_)
+    ));
+    assert!(nothing_for(&mut old_queue));
+
+    h1.subscription_event("s1", update("s1", "from here"));
+    assert_eq!(text_of(&next_event(&mut share).await), "from here");
+
+    // The last handler here goes. The subscription may live on elsewhere,
+    // so this is a fault for the node that owns it, not its end.
+    drop(h1);
+    match tokio::time::timeout(Duration::from_secs(5), share.next())
+        .await
+        .unwrap()
+    {
+        Some(Err(fault)) => assert_eq!(fault.kind, FaultKind::NoHandler),
+        other => panic!("expected a fault, got {other:?}"),
+    }
+    assert!(share.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_share_no_handler_here_can_hold_is_refused() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (_old, _old_queue) = watch_handler(&f, &bus, "old", false);
+    let fault = f
+        .hub
+        .open_subscription_share(&bus, None, subscription("s1", "Watch"))
+        .await
+        .err()
+        .expect("nobody here holds it");
+    assert_eq!(fault.kind, FaultKind::NoHandler);
+    assert!(bus.engine.subscription_stats().is_empty());
+}
+
+#[tokio::test]
+async fn a_share_can_name_the_handler_that_answers() {
+    let f = fixture();
+    let bus = f.hub.bus("default");
+    let (h1, mut q1) = watch_handler(&f, &bus, "h1", false);
+    let (_h2, mut q2) = watch_handler(&f, &bus, "h2", true);
+    let mut share = f
+        .hub
+        .open_subscription_share(
+            &bus,
+            Some(ClientId("h1".into())),
+            subscription("s1", "Watch"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv(&mut q1).await,
+        ToQueryHandler::Subscription(_)
+    ));
+    assert!(matches!(
+        recv(&mut q2).await,
+        ToQueryHandler::JoinSubscription(_)
+    ));
+    h1.subscription_event(
+        "s1",
+        SubscriptionEvent::Initial(query_result("s1", "initial")),
+    );
+    assert!(matches!(
+        next_event(&mut share).await,
+        SubscriptionEvent::Initial(_)
+    ));
 }

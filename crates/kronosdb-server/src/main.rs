@@ -489,11 +489,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         appends: Arc::clone(&appends),
         // A retried append is recognised only while the stores keep their
         // newest events by identifier.
-        features: if config.retry_window_events > 0 {
-            kronosdb_protocol::net::feature::RETRY_SAFE_APPENDS
-        } else {
-            0
-        },
+        features: kronosdb_protocol::net::feature::SHARED_SUBSCRIPTION_QUERIES
+            | if config.retry_window_events > 0 {
+                kronosdb_protocol::net::feature::RETRY_SAFE_APPENDS
+            } else {
+                0
+            },
         hub: Arc::clone(&hub),
         schedules: Arc::clone(&schedules),
     }));

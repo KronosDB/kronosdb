@@ -8,7 +8,7 @@ use crate::codec::*;
 /// The protocol version this code speaks.
 pub const PROTOCOL_VERSION: u16 = 2;
 /// CRC32C of the schema source, for checking generated code is in sync.
-pub const SCHEMA_HASH: &str = "5dcacfb3";
+pub const SCHEMA_HASH: &str = "4519573f";
 
 /// Why a request failed. Unknown codes must be treated as `internal`.
 ///
@@ -681,7 +681,8 @@ pub struct Hello<'a> {
     /// Highest protocol version the client speaks.
     pub version: u16,
     /// Feature bits the client would like to use. Bit 0 (`0x1`): appends that
-    /// can be sent again.
+    /// can be sent again. Bit 1 (`0x2`): subscription queries that every
+    /// handler of their query holds.
     pub features: u64,
     /// Stored record layout the client decodes. Version 2 knows layout 3.
     pub record_format: u8,
@@ -3902,6 +3903,40 @@ impl<'a> HandleSubscriptionQuery<'a> {
     }
 }
 
+/// A subscription query another handler answers the initial result of. This
+/// handler holds it too: it may send it updates and end it, and is told of
+/// its permits and its cancel like the handler that was asked. Sent only on
+/// a connection granted feature bit 1, and not answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinSubscriptionQuery<'a> {
+    pub subscription: SubscriptionQuery<'a>,
+}
+
+impl<'a> JoinSubscriptionQuery<'a> {
+    pub const KIND: u16 = 0x8309;
+
+    pub fn decode(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            subscription: SubscriptionQuery::decode(r)?,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let subscription = &self.subscription;
+        subscription.encode(w)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn to_json(&self) -> serde_json::Value {
+        #[allow(unused_mut)]
+        let mut m = serde_json::Map::new();
+        let subscription = &self.subscription;
+        m.insert("subscription".into(), subscription.to_json());
+        serde_json::Value::Object(m)
+    }
+}
+
 /// The subscriber granted more updates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionQueryPermits<'a> {
@@ -6396,6 +6431,63 @@ impl<'a> RelaySubscription<'a> {
     }
 }
 
+/// A subscription query for every handler of its query connected to this
+/// node, from the node its subscriber is connected to. `answering_client_id`
+/// is the handler here that answers the initial result, or empty when a
+/// handler elsewhere does. Answered with SubscriptionQueryEvent frames; the
+/// opening node grants update Permits and ends it with Cancel. It fails with
+/// `no_handler` when no handler here holds the subscription, or none any
+/// longer, which does not end the subscription for the others. Sent only on
+/// a connection granted feature bit 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinSubscription<'a> {
+    pub bus: &'a str,
+    pub answering_client_id: &'a str,
+    pub subscription: SubscriptionQuery<'a>,
+}
+
+impl<'a> JoinSubscription<'a> {
+    pub const KIND: u16 = 0x1203;
+
+    pub fn decode(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            bus: r.str16()?,
+            answering_client_id: r.str16()?,
+            subscription: SubscriptionQuery::decode(r)?,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let bus = &self.bus;
+        put_str16(w, bus, "JoinSubscription.bus")?;
+        let answering_client_id = &self.answering_client_id;
+        put_str16(
+            w,
+            answering_client_id,
+            "JoinSubscription.answering_client_id",
+        )?;
+        let subscription = &self.subscription;
+        subscription.encode(w)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn to_json(&self) -> serde_json::Value {
+        #[allow(unused_mut)]
+        let mut m = serde_json::Map::new();
+        let bus = &self.bus;
+        m.insert("bus".into(), serde_json::json!(*bus));
+        let answering_client_id = &self.answering_client_id;
+        m.insert(
+            "answering_client_id".into(),
+            serde_json::json!(*answering_client_id),
+        );
+        let subscription = &self.subscription;
+        m.insert("subscription".into(), subscription.to_json());
+        serde_json::Value::Object(m)
+    }
+}
+
 /// Every frame this version knows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame<'a> {
@@ -6464,6 +6556,7 @@ pub enum Frame<'a> {
     QueryPermits(QueryPermits<'a>),
     OpenSubscriptionQuery(OpenSubscriptionQuery<'a>),
     HandleSubscriptionQuery(HandleSubscriptionQuery<'a>),
+    JoinSubscriptionQuery(JoinSubscriptionQuery<'a>),
     SubscriptionQueryPermits(SubscriptionQueryPermits<'a>),
     CancelSubscriptionQuery(CancelSubscriptionQuery<'a>),
     SubscriptionQueryHandled(SubscriptionQueryHandled<'a>),
@@ -6507,6 +6600,7 @@ pub enum Frame<'a> {
     ForwardCommand(ForwardCommand<'a>),
     ForwardQuery(ForwardQuery<'a>),
     RelaySubscription(RelaySubscription<'a>),
+    JoinSubscription(JoinSubscription<'a>),
 }
 
 impl<'a> Frame<'a> {
@@ -6577,6 +6671,7 @@ impl<'a> Frame<'a> {
             Frame::QueryPermits(_) => QueryPermits::KIND,
             Frame::OpenSubscriptionQuery(_) => OpenSubscriptionQuery::KIND,
             Frame::HandleSubscriptionQuery(_) => HandleSubscriptionQuery::KIND,
+            Frame::JoinSubscriptionQuery(_) => JoinSubscriptionQuery::KIND,
             Frame::SubscriptionQueryPermits(_) => SubscriptionQueryPermits::KIND,
             Frame::CancelSubscriptionQuery(_) => CancelSubscriptionQuery::KIND,
             Frame::SubscriptionQueryHandled(_) => SubscriptionQueryHandled::KIND,
@@ -6620,6 +6715,7 @@ impl<'a> Frame<'a> {
             Frame::ForwardCommand(_) => ForwardCommand::KIND,
             Frame::ForwardQuery(_) => ForwardQuery::KIND,
             Frame::RelaySubscription(_) => RelaySubscription::KIND,
+            Frame::JoinSubscription(_) => JoinSubscription::KIND,
         }
     }
 
@@ -6690,6 +6786,7 @@ impl<'a> Frame<'a> {
             Frame::QueryPermits(_) => "QueryPermits",
             Frame::OpenSubscriptionQuery(_) => "OpenSubscriptionQuery",
             Frame::HandleSubscriptionQuery(_) => "HandleSubscriptionQuery",
+            Frame::JoinSubscriptionQuery(_) => "JoinSubscriptionQuery",
             Frame::SubscriptionQueryPermits(_) => "SubscriptionQueryPermits",
             Frame::CancelSubscriptionQuery(_) => "CancelSubscriptionQuery",
             Frame::SubscriptionQueryHandled(_) => "SubscriptionQueryHandled",
@@ -6733,6 +6830,7 @@ impl<'a> Frame<'a> {
             Frame::ForwardCommand(_) => "ForwardCommand",
             Frame::ForwardQuery(_) => "ForwardQuery",
             Frame::RelaySubscription(_) => "RelaySubscription",
+            Frame::JoinSubscription(_) => "JoinSubscription",
         }
     }
 
@@ -6813,6 +6911,9 @@ impl<'a> Frame<'a> {
             HandleSubscriptionQuery::KIND => {
                 Frame::HandleSubscriptionQuery(HandleSubscriptionQuery::decode(r)?)
             }
+            JoinSubscriptionQuery::KIND => {
+                Frame::JoinSubscriptionQuery(JoinSubscriptionQuery::decode(r)?)
+            }
             SubscriptionQueryPermits::KIND => {
                 Frame::SubscriptionQueryPermits(SubscriptionQueryPermits::decode(r)?)
             }
@@ -6874,6 +6975,7 @@ impl<'a> Frame<'a> {
             ForwardCommand::KIND => Frame::ForwardCommand(ForwardCommand::decode(r)?),
             ForwardQuery::KIND => Frame::ForwardQuery(ForwardQuery::decode(r)?),
             RelaySubscription::KIND => Frame::RelaySubscription(RelaySubscription::decode(r)?),
+            JoinSubscription::KIND => Frame::JoinSubscription(JoinSubscription::decode(r)?),
             _ => return Ok(None),
         }))
     }
@@ -6945,6 +7047,7 @@ impl<'a> Frame<'a> {
             Frame::QueryPermits(f) => f.encode(w),
             Frame::OpenSubscriptionQuery(f) => f.encode(w),
             Frame::HandleSubscriptionQuery(f) => f.encode(w),
+            Frame::JoinSubscriptionQuery(f) => f.encode(w),
             Frame::SubscriptionQueryPermits(f) => f.encode(w),
             Frame::CancelSubscriptionQuery(f) => f.encode(w),
             Frame::SubscriptionQueryHandled(f) => f.encode(w),
@@ -6988,6 +7091,7 @@ impl<'a> Frame<'a> {
             Frame::ForwardCommand(f) => f.encode(w),
             Frame::ForwardQuery(f) => f.encode(w),
             Frame::RelaySubscription(f) => f.encode(w),
+            Frame::JoinSubscription(f) => f.encode(w),
         }
     }
 
@@ -7059,6 +7163,7 @@ impl<'a> Frame<'a> {
             Frame::QueryPermits(f) => f.to_json(),
             Frame::OpenSubscriptionQuery(f) => f.to_json(),
             Frame::HandleSubscriptionQuery(f) => f.to_json(),
+            Frame::JoinSubscriptionQuery(f) => f.to_json(),
             Frame::SubscriptionQueryPermits(f) => f.to_json(),
             Frame::CancelSubscriptionQuery(f) => f.to_json(),
             Frame::SubscriptionQueryHandled(f) => f.to_json(),
@@ -7102,6 +7207,7 @@ impl<'a> Frame<'a> {
             Frame::ForwardCommand(f) => f.to_json(),
             Frame::ForwardQuery(f) => f.to_json(),
             Frame::RelaySubscription(f) => f.to_json(),
+            Frame::JoinSubscription(f) => f.to_json(),
         }
     }
 }

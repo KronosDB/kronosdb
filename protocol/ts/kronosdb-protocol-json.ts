@@ -1274,6 +1274,18 @@ export function HandleSubscriptionQueryFromJson(j: J): P.HandleSubscriptionQuery
   };
 }
 
+export function JoinSubscriptionQueryToJson(v: P.JoinSubscriptionQuery): J {
+  return {
+    subscription: SubscriptionQueryToJson(v.subscription),
+  };
+}
+
+export function JoinSubscriptionQueryFromJson(j: J): P.JoinSubscriptionQuery {
+  return {
+    subscription: SubscriptionQueryFromJson(j.subscription),
+  };
+}
+
 export function SubscriptionQueryPermitsToJson(v: P.SubscriptionQueryPermits): J {
   return {
     subscription_id: v.subscriptionId,
@@ -2084,6 +2096,22 @@ export function RelaySubscriptionFromJson(j: J): P.RelaySubscription {
   };
 }
 
+export function JoinSubscriptionToJson(v: P.JoinSubscription): J {
+  return {
+    bus: v.bus,
+    answering_client_id: v.answeringClientId,
+    subscription: SubscriptionQueryToJson(v.subscription),
+  };
+}
+
+export function JoinSubscriptionFromJson(j: J): P.JoinSubscription {
+  return {
+    bus: String(j.bus),
+    answeringClientId: String(j.answering_client_id),
+    subscription: SubscriptionQueryFromJson(j.subscription),
+  };
+}
+
 export function recordToJson(r: StoredRecord): J {
   return { flags: r.flags, event: EventRecordToJson(r.event) };
 }
@@ -2159,6 +2187,7 @@ export function frameBodyToJson(frame: Frame): J {
     case "QueryPermits": return QueryPermitsToJson(frame.body);
     case "OpenSubscriptionQuery": return OpenSubscriptionQueryToJson(frame.body);
     case "HandleSubscriptionQuery": return HandleSubscriptionQueryToJson(frame.body);
+    case "JoinSubscriptionQuery": return JoinSubscriptionQueryToJson(frame.body);
     case "SubscriptionQueryPermits": return SubscriptionQueryPermitsToJson(frame.body);
     case "CancelSubscriptionQuery": return CancelSubscriptionQueryToJson(frame.body);
     case "SubscriptionQueryHandled": return SubscriptionQueryHandledToJson(frame.body);
@@ -2202,6 +2231,7 @@ export function frameBodyToJson(frame: Frame): J {
     case "ForwardCommand": return ForwardCommandToJson(frame.body);
     case "ForwardQuery": return ForwardQueryToJson(frame.body);
     case "RelaySubscription": return RelaySubscriptionToJson(frame.body);
+    case "JoinSubscription": return JoinSubscriptionToJson(frame.body);
   }
 }
 
@@ -2272,6 +2302,7 @@ export function frameFromJson(name: string, body: J): Frame {
     case "QueryPermits": return { name: "QueryPermits", body: QueryPermitsFromJson(body) };
     case "OpenSubscriptionQuery": return { name: "OpenSubscriptionQuery", body: OpenSubscriptionQueryFromJson(body) };
     case "HandleSubscriptionQuery": return { name: "HandleSubscriptionQuery", body: HandleSubscriptionQueryFromJson(body) };
+    case "JoinSubscriptionQuery": return { name: "JoinSubscriptionQuery", body: JoinSubscriptionQueryFromJson(body) };
     case "SubscriptionQueryPermits": return { name: "SubscriptionQueryPermits", body: SubscriptionQueryPermitsFromJson(body) };
     case "CancelSubscriptionQuery": return { name: "CancelSubscriptionQuery", body: CancelSubscriptionQueryFromJson(body) };
     case "SubscriptionQueryHandled": return { name: "SubscriptionQueryHandled", body: SubscriptionQueryHandledFromJson(body) };
@@ -2315,6 +2346,7 @@ export function frameFromJson(name: string, body: J): Frame {
     case "ForwardCommand": return { name: "ForwardCommand", body: ForwardCommandFromJson(body) };
     case "ForwardQuery": return { name: "ForwardQuery", body: ForwardQueryFromJson(body) };
     case "RelaySubscription": return { name: "RelaySubscription", body: RelaySubscriptionFromJson(body) };
+    case "JoinSubscription": return { name: "JoinSubscription", body: JoinSubscriptionFromJson(body) };
     default: throw new Error(`unknown frame ${name}`);
   }
 }

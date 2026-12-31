@@ -7,15 +7,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::DashMap;
+use kronosdb_messaging::api::SubscriptionQueryDispatcher;
 use kronosdb_messaging::engine::MessagingEngine;
 use kronosdb_messaging::query::QueryResult;
+use kronosdb_messaging::subscription::{Ended, SubscriptionQuery};
+use kronosdb_messaging::types::ClientId;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::types::{Fault, FaultKind, ToCommandHandler, ToQueryHandler};
+use super::subscriptions::{Home, update_of};
+use super::types::{Fault, FaultKind, SubscriptionEvent, ToCommandHandler, ToQueryHandler};
 
 /// The way to one handler stream. `stream` tells a stream's own link from
 /// the one that replaced it when a client reconnects.
@@ -31,6 +35,10 @@ pub(super) struct Link<M> {
     /// factor it asked for. This is what the client has on this bus: the
     /// engine's subscriptions and the table's rows follow it.
     pub(super) subscribed: HashMap<String, i32>,
+    /// Whether the stream takes subscription queries another handler
+    /// answers the initial result of. A query stream on a connection that
+    /// was granted the feature; never a command stream.
+    pub(super) joins: bool,
 }
 
 impl<M> Link<M> {
@@ -41,6 +49,7 @@ impl<M> Link<M> {
             cancel,
             opened: Instant::now(),
             subscribed: HashMap::new(),
+            joins: false,
         }
     }
 }
@@ -70,6 +79,9 @@ pub struct Bus {
     pub(super) collectors: DashMap<String, Arc<Collector>>,
     /// Subscription queries waiting for their handler's initial result.
     pub(super) initials: DashMap<String, oneshot::Sender<QueryResult>>,
+    /// Subscription queries whose subscriber is connected to this node, with
+    /// what holds them on other nodes.
+    pub(super) homes: DashMap<String, Home>,
 }
 
 impl Bus {
@@ -81,6 +93,94 @@ impl Bus {
             query_links: DashMap::new(),
             collectors: DashMap::new(),
             initials: DashMap::new(),
+            homes: DashMap::new(),
+        }
+    }
+
+    /// Has every handler stream of the subscription's query that takes
+    /// subscriptions it is not asked to answer hold this one, except those
+    /// that hold it already. Returns what did not fit a stream's queue, for
+    /// the caller to send where it can wait.
+    ///
+    /// A handler becomes a holder under its link's lock, as it stops being
+    /// one when its stream ends: the two cannot cross and leave a holder
+    /// that has no stream.
+    pub(super) fn join_handlers(
+        &self,
+        subscription: &Arc<SubscriptionQuery>,
+    ) -> Vec<(mpsc::Sender<ToQueryHandler>, ToQueryHandler)> {
+        let mut waiting = Vec::new();
+        for link in self.query_links.iter() {
+            if !link.joins || !link.subscribed.contains_key(&subscription.query_name) {
+                continue;
+            }
+            let handler = ClientId(link.key().clone());
+            if !self
+                .engine
+                .join_subscription(&subscription.subscription_id, &handler)
+            {
+                continue;
+            }
+            let message = ToQueryHandler::JoinSubscription(Arc::clone(subscription));
+            if let Err(TrySendError::Full(message)) = link.tx.try_send(message) {
+                waiting.push((link.tx.clone(), message));
+            }
+        }
+        waiting
+    }
+
+    /// What a handler here, or a node whose handlers hold the subscription,
+    /// says of it. `from` is the handler that said it, which is not told
+    /// what it already knows.
+    pub(super) fn subscription_event(
+        &self,
+        subscription_id: &str,
+        event: SubscriptionEvent,
+        from: Option<&str>,
+    ) {
+        match event {
+            // The initial result goes to the subscriber ahead of every
+            // update, by its own path.
+            SubscriptionEvent::Initial(result) => {
+                if let Some((_, initial)) = self.initials.remove(subscription_id) {
+                    self.engine.subscription_answered(subscription_id);
+                    let _ = initial.send(result);
+                } else {
+                    tracing::warn!(
+                        subscription_id,
+                        "subscription initial result dropped: subscriber gone or already answered"
+                    );
+                }
+            }
+            event => {
+                let Some(update) = update_of(subscription_id, event) else {
+                    return;
+                };
+                // A terminal update that got through retired the
+                // subscription, so its channel closes and nothing leaks.
+                if let Some(ended) = self.engine.send_update(subscription_id, update) {
+                    self.subscription_over(&ended, from);
+                }
+            }
+        }
+    }
+
+    /// The subscription is over: what the bus kept for it goes, its share
+    /// on other nodes ends, and the handlers that still held it are told to
+    /// stop, except `already_knows`. Harmless for one that was over already.
+    pub(super) fn subscription_over(&self, ended: &Ended, already_knows: Option<&str>) {
+        self.initials.remove(&ended.subscription_id);
+        self.homes.remove(&ended.subscription_id);
+        for holder in &ended.holders {
+            if already_knows == Some(holder.0.as_str()) {
+                continue;
+            }
+            self.nudge_query_handler(
+                &holder.0,
+                ToQueryHandler::CancelSubscription {
+                    subscription_id: ended.subscription_id.clone(),
+                },
+            );
         }
     }
 

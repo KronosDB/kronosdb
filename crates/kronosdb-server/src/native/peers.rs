@@ -13,13 +13,13 @@ use kronosdb_messaging::command::{Command, CommandResult};
 use kronosdb_messaging::query::QueryResult;
 use kronosdb_messaging::subscription::SubscriptionQuery;
 use kronosdb_protocol as p;
-use kronosdb_protocol::net::NetError;
 use kronosdb_protocol::net::client::{ClientStream, Connection};
+use kronosdb_protocol::net::{NetError, feature};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::wire::{self, Source};
-use crate::hub::{BoxFuture, Fault, Peers, QueryLeg, RemoteFeed};
+use crate::hub::{BoxFuture, Fault, FaultKind, Peers, QueryLeg, RemoteFeed};
 
 /// Time beyond a forwarded command's budget to wait for the owning node's
 /// answer, which it gives (in-band) when the budget runs out.
@@ -32,7 +32,10 @@ pub struct NativePeers {
 
 impl NativePeers {
     pub fn new(cluster: Arc<ClusterManager>) -> Self {
-        let pool = PeerPool::new(cluster.cluster_config().peer_transport.clone());
+        let pool = PeerPool::with_features(
+            cluster.cluster_config().peer_transport.clone(),
+            feature::SHARED_SUBSCRIPTION_QUERIES,
+        );
         Self { cluster, pool }
     }
 
@@ -106,26 +109,40 @@ impl Peers for NativePeers {
         })
     }
 
-    fn relay_subscription<'a>(
+    fn join_subscription<'a>(
         &'a self,
         node: u64,
         bus: &'a str,
-        target_client_id: String,
+        answering: Option<String>,
         subscription: SubscriptionQuery,
     ) -> BoxFuture<'a, Result<RemoteFeed, Fault>> {
         Box::pin(async move {
             let connection = self.connection(node).await?;
-            let stream = connection
-                .open(
-                    &p::Frame::RelaySubscription(p::RelaySubscription {
-                        bus,
-                        target_client_id: &target_client_id,
-                        subscription: wire::wire_subscription(&subscription),
-                    }),
-                    false,
-                )
-                .await
-                .map_err(net_fault)?;
+            let shares = connection.welcome().features & feature::SHARED_SUBSCRIPTION_QUERIES != 0;
+            let request = match &answering {
+                _ if shares => p::Frame::JoinSubscription(p::JoinSubscription {
+                    bus,
+                    answering_client_id: answering.as_deref().unwrap_or_default(),
+                    subscription: wire::wire_subscription(&subscription),
+                }),
+                // A node of an older version relays a subscription to the
+                // one handler that answers it, and to no other.
+                Some(target) => p::Frame::RelaySubscription(p::RelaySubscription {
+                    bus,
+                    target_client_id: target,
+                    subscription: wire::wire_subscription(&subscription),
+                }),
+                None => {
+                    return Err(Fault::new(
+                        FaultKind::NoHandler,
+                        format!(
+                            "no handler available: node {node} does not have its handlers hold \
+                             the subscription queries of other nodes"
+                        ),
+                    ));
+                }
+            };
+            let stream = connection.open(&request, false).await.map_err(net_fault)?;
             let (events_tx, events) = mpsc::channel(64);
             let (permits, permits_rx) = mpsc::unbounded_channel();
             tokio::spawn(pump_relay(stream, events_tx, permits_rx));

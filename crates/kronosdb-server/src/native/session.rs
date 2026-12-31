@@ -88,6 +88,8 @@ impl Bindings {
 
 pub struct Session {
     principal: RwLock<Arc<Principal>>,
+    /// The feature bits Welcome granted the connection.
+    features: u64,
     contexts: RwLock<Bindings>,
     buses: RwLock<Bindings>,
 }
@@ -114,9 +116,21 @@ impl Session {
         );
         Self {
             principal: RwLock::new(principal),
+            features: 0,
             contexts: RwLock::new(contexts),
             buses: RwLock::new(buses),
         }
+    }
+
+    /// The session of a connection granted `features`.
+    pub fn granted(mut self, features: u64) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// Whether Welcome granted the connection this feature bit.
+    pub fn has(&self, feature: u64) -> bool {
+        self.features & feature != 0
     }
 
     pub fn principal(&self) -> Arc<Principal> {

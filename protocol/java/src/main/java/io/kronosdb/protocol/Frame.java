@@ -69,6 +69,7 @@ public sealed interface Frame permits
         QueryPermits,
         OpenSubscriptionQuery,
         HandleSubscriptionQuery,
+        JoinSubscriptionQuery,
         SubscriptionQueryPermits,
         CancelSubscriptionQuery,
         SubscriptionQueryHandled,
@@ -111,7 +112,8 @@ public sealed interface Frame permits
         Cursors,
         ForwardCommand,
         ForwardQuery,
-        RelaySubscription {
+        RelaySubscription,
+        JoinSubscription {
 
     /** The frame kind on the wire. */
     int kind();

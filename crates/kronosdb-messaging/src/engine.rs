@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -12,8 +13,8 @@ use crate::command::{
 use crate::handler::MessageTypeDetail;
 use crate::query::{PendingQuery, Query, QueryBus, QueryError};
 use crate::subscription::{
-    SubscriptionError, SubscriptionInfo, SubscriptionQuery, SubscriptionRegistry,
-    SubscriptionUpdate,
+    Answer, Ended, Granted, Left, SubscriptionError, SubscriptionInfo, SubscriptionQuery,
+    SubscriptionRegistry, SubscriptionUpdate, WhenUnheld,
 };
 use crate::types::{ClientId, ComponentName};
 
@@ -212,24 +213,49 @@ impl SubscriptionQueryDispatcher for MessagingEngine {
         self.subscriptions.open_to(query, target)
     }
 
-    fn send_update(&self, subscription_id: &str, update: SubscriptionUpdate) {
-        self.subscriptions.send_update(subscription_id, update);
+    fn subscribe_with(
+        &self,
+        query: SubscriptionQuery,
+        answer: Answer<'_>,
+        when_unheld: WhenUnheld,
+    ) -> Result<(PendingQuery, mpsc::Receiver<SubscriptionUpdate>), SubscriptionError> {
+        self.subscriptions.open_with(query, answer, when_unheld)
     }
 
-    fn grant_subscription_permits(&self, subscription_id: &str, permits: i64) {
-        self.subscriptions.grant_permits(subscription_id, permits);
+    fn join_subscription(&self, subscription_id: &str, handler: &ClientId) -> bool {
+        self.subscriptions.join(subscription_id, handler)
+    }
+
+    fn join_subscriptions(
+        &self,
+        query_name: &str,
+        handler: &ClientId,
+    ) -> Vec<Arc<SubscriptionQuery>> {
+        self.subscriptions.join_all(query_name, handler)
+    }
+
+    fn subscription_answered(&self, subscription_id: &str) {
+        self.subscriptions.initial_answered(subscription_id);
+    }
+
+    fn send_update(&self, subscription_id: &str, update: SubscriptionUpdate) -> Option<Ended> {
+        self.subscriptions.send_update(subscription_id, update)
+    }
+
+    fn grant_subscription_permits(&self, subscription_id: &str, permits: i64) -> Granted {
+        self.subscriptions.grant_permits(subscription_id, permits)
     }
 
     fn complete_subscription(&self, subscription_id: &str) {
         self.subscriptions.complete(subscription_id);
     }
 
-    fn cancel_subscription(&self, subscription_id: &str) -> Option<ClientId> {
+    fn cancel_subscription(&self, subscription_id: &str) -> Vec<ClientId> {
         self.subscriptions.cancel(subscription_id)
     }
 
-    fn fail_handler_subscriptions(&self, handler: &ClientId) {
-        self.subscriptions.fail_handler_subscriptions(handler);
+    fn subscription_handler_left(&self, handler: &ClientId, query_name: Option<&str>) -> Left {
+        self.subscriptions.handler_left(handler, query_name)
     }
 }
 
@@ -242,9 +268,32 @@ impl MessagingEngine {
     }
 
     /// Removes the subscription queries `client_id` opened as a subscriber,
-    /// leaving every handler registration it holds as it is.
-    pub fn remove_subscriber(&self, client_id: &ClientId) {
-        self.subscriptions.remove_subscriber(client_id);
+    /// leaving every handler registration it holds as it is. Returns them
+    /// with the handlers that held each.
+    pub fn remove_subscriber(&self, client_id: &ClientId) -> Vec<Ended> {
+        self.subscriptions.remove_subscriber(client_id)
+    }
+
+    /// Handlers on another node hold the subscription too. False when the
+    /// subscription is over.
+    pub fn subscription_joined_remotely(&self, subscription_id: &str) -> bool {
+        self.subscriptions.remote_joined(subscription_id)
+    }
+
+    /// The handlers on another node no longer hold the subscription;
+    /// `answering` when one of them was asked for its initial result.
+    /// Returns the subscription if that ended it.
+    pub fn subscription_left_remotely(
+        &self,
+        subscription_id: &str,
+        answering: bool,
+    ) -> Option<Ended> {
+        self.subscriptions.remote_left(subscription_id, answering)
+    }
+
+    /// Whether no handler, here or elsewhere, holds the subscription.
+    pub fn subscription_unheld(&self, subscription_id: &str) -> bool {
+        self.subscriptions.is_unheld(subscription_id)
     }
 }
 

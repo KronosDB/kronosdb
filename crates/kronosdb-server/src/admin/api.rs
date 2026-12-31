@@ -277,6 +277,7 @@ fn subscriptions(state: &AdminState) -> Value {
                 "subscriber_client_id": s.subscriber_client_id.0,
                 "subscriber_component": s.subscriber_component.0,
                 "handler_client_id": s.handler_client_id.0,
+                "handler_client_ids": s.handler_client_ids.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
                 "open_secs": s.since_opened.as_secs(),
             })
         })

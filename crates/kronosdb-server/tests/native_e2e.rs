@@ -265,13 +265,21 @@ async fn welcome_grants_retry_safe_appends_only_where_retries_are_recognised() {
     );
     // Only what was asked for, and nothing the server does not know.
     assert_eq!(granted(&node, 0).await, 0);
-    assert_eq!(granted(&node, u64::MAX).await, feature::RETRY_SAFE_APPENDS);
+    assert_eq!(
+        granted(&node, u64::MAX).await,
+        feature::RETRY_SAFE_APPENDS | feature::SHARED_SUBSCRIPTION_QUERIES
+    );
 
     let off = work_dir("retry-feature-off");
     let config = off.join("kronosdb.toml");
     std::fs::write(&config, "[storage]\nretry-window-events = 0\n").unwrap();
     let node = spawn_with(&off, &[("KRONOSDB_CONFIG", config.to_str().unwrap())]);
     assert_eq!(granted(&node, feature::RETRY_SAFE_APPENDS).await, 0);
+    // What it grants besides does not depend on the retry window.
+    assert_eq!(
+        granted(&node, u64::MAX).await,
+        feature::SHARED_SUBSCRIPTION_QUERIES
+    );
 }
 
 /// Records go from the client's frame into the segment as they are (the server
